@@ -9,8 +9,9 @@ import java.util.List;
 /**
  * Reassembles ITSQ C-V2X capture records from the receiver's byte stream (BLE notifications
  * or USB, same bytes). Layout as observed from firmware 2.2.7 (not documented by the dev):
- * "ITSQ", u32 seq @8, u32 uptime us @12, u16 MHz @20, u32 sample rate @24, u16 samples @32,
- * 44-byte header, then one byte per sample.
+ * "ITSQ", u32 seq @8, u32 uptime us @12, u16 MHz @20, u32 sample rate @24, i32 capture centre
+ * offset from the channel centre in Hz @28, u16 samples @32, 44-byte header, then one byte per sample
+ * (signed 4-bit I high nibble, Q low nibble).
  */
 final class ItsqParser {
     static final int HDR = 44;
@@ -18,12 +19,13 @@ final class ItsqParser {
 
     static final class Record {
         final long seq, uptimeUs, sampleRate;
-        final int mhz, samples;
+        final int mhz, samples, foffHz;
         final long streamOffset;
+        final byte[] iq; // the samples, for decoding
 
-        Record(long seq, long uptimeUs, int mhz, long sampleRate, int samples, long streamOffset) {
-            this.seq = seq; this.uptimeUs = uptimeUs; this.mhz = mhz;
-            this.sampleRate = sampleRate; this.samples = samples; this.streamOffset = streamOffset;
+        Record(long seq, long uptimeUs, int mhz, long sampleRate, int foffHz, int samples, long streamOffset, byte[] iq) {
+            this.seq = seq; this.uptimeUs = uptimeUs; this.mhz = mhz; this.sampleRate = sampleRate;
+            this.foffHz = foffHz; this.samples = samples; this.streamOffset = streamOffset; this.iq = iq;
         }
     }
 
@@ -45,7 +47,8 @@ final class ItsqParser {
             int n = bb.getShort(i + 32) & 0xffff;
             if (i + HDR + n > len) break; // record not complete yet
             out.add(new Record(bb.getInt(i + 8) & 0xffffffffL, bb.getInt(i + 12) & 0xffffffffL,
-                    bb.getShort(i + 20) & 0xffff, bb.getInt(i + 24) & 0xffffffffL, n, base + i));
+                    bb.getShort(i + 20) & 0xffff, bb.getInt(i + 24) & 0xffffffffL, bb.getInt(i + 28), n, base + i,
+                    Arrays.copyOfRange(buf, i + HDR, i + HDR + n)));
             end = i + HDR + n;
             i = find(end);
         }

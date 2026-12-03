@@ -13,4 +13,5 @@ android {
 }
 dependencies {
     testImplementation("junit:junit:4.13.2")
+    testImplementation("org.json:json:20240303") // real org.json for unit tests (android.jar has stubs)
 }
