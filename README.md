@@ -11,6 +11,14 @@ with its signal timing.
 | `cv2x-decoder/` | Work-in-progress C-V2X decoder in Python (PSCCH/SCI, PSSCH/turbo) for the raw captures. |
 | `udot-samples/` | Converter for UDOT's public MAP/SPaT data used by the app's replay mode. |
 
-The `ITSQ` record format and the receiver's BLE interface are documented from observation in
-`esp32-capture/capture.py` and the app's `ItsqParser`. Firmware and the V2X2MAP app are by
-their author (github.com/pit711/V2X2MAP); see issue #20 there.
+## Credits
+
+This project is built entirely on **[V2X2MAP](https://github.com/pit711/V2X2MAP)** by
+**Peter Holzhauser**: the ESP32-C5 receiver firmware (including its C-V2X capture mode) and
+the V2X2MAP app that first decoded UDOT's C-V2X roadside units for us. V2X2MAP is itself a fork
+of [OpenTrafficMap's its-g5-receiver-firmware](https://codeberg.org/opentrafficmap/its-g5-receiver-firmware).
+
+Nothing here contains code from V2X2MAP. The receiver's `ITSQ` capture format and BLE interface
+are documented from observation (`esp32-capture/capture.py`, the app's `ItsqParser`) so these
+tools can talk to his receivers. See [issue #20](https://github.com/pit711/v2x2map/issues/20)
+for the test results we shared with him.
