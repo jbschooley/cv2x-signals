@@ -1,0 +1,25 @@
+[package]
+name = "cv2x"
+version = "0.1.0"
+edition = "2021"
+description = "C-V2X (LTE-V2X sidelink) receiver for ESP32-C5 ITSQ captures: PHY, L2 and J2735 SPAT/MapData"
+license = "MIT"
+publish = false
+
+[dependencies]
+libm = "0.2"   # float math without std, so the core can build no_std (alloc only)
+
+[features]
+default = ["std"]
+std = []   # off: no_std + alloc core (e.g. a microcontroller); the host supplies allocator and panic handler
+
+[dev-dependencies]
+serde_json = "1"
+
+[profile.release]
+debug = true      # symbols for profiling
+codegen-units = 1
+lto = "fat"
+
+[profile.test]
+opt-level = 3     # the parity tests decode real captures
