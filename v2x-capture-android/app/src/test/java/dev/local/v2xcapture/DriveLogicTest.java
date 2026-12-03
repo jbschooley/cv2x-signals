@@ -1,0 +1,97 @@
+package dev.local.v2xcapture;
+
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNull;
+
+import java.util.List;
+import org.junit.Test;
+
+public class DriveLogicTest {
+    private static final double M = 1 / 111320.0; // degrees latitude per metre
+    private static final double LAT = 40.30, LON = -111.70;
+    private static final double LON_M = M / Math.cos(Math.toRadians(LAT));
+
+    /** Two northbound lanes 3.66 m apart (stop bar at LAT), straight and left. */
+    private static List<DriveLogic.Lane> lanes() {
+        DriveLogic.Lane straight = new DriveLogic.Lane(1, 10, 5, new double[][]{{LAT, LON}, {LAT - 100 * M, LON}});
+        straight.movements.put('S', 4);
+        straight.movements.put('R', 4);
+        DriveLogic.Lane left = new DriveLogic.Lane(1, 11, 5,
+                new double[][]{{LAT, LON - 3.66 * LON_M}, {LAT - 100 * M, LON - 3.66 * LON_M}});
+        left.movements.put('L', 7);
+        return List.of(straight, left);
+    }
+
+    @Test
+    public void matchesApproachAheadAndLaneWhenAccurate() {
+        // 50 m before the stop bar, in the straight lane, heading north, 1 m accuracy
+        DriveLogic.Match m = DriveLogic.match(lanes(), LAT - 50 * M, LON, 0, 1.0, 3.66);
+        assertNotNull(m);
+        assertEquals(5, m.approach);
+        assertEquals(50, m.toStopBarM, 0.5);
+        assertNotNull(m.lane);
+        assertEquals(10, m.lane.id);
+        assertEquals(Integer.valueOf(4), m.movements.get('S'));
+        assertNull(m.movements.get('L'));
+    }
+
+    @Test
+    public void approachOnlyWhenGpsIsCoarse() {
+        DriveLogic.Match m = DriveLogic.match(lanes(), LAT - 50 * M, LON, 0, 5.0, 3.66);
+        assertNotNull(m);
+        assertNull(m.lane);
+        assertEquals(Integer.valueOf(4), m.movements.get('S')); // all movements of the approach
+        assertEquals(Integer.valueOf(7), m.movements.get('L'));
+    }
+
+    @Test
+    public void lookaheadExtendsBeyondTheMappedLane() {
+        DriveLogic.Match m = DriveLogic.match(lanes(), LAT - 250 * M, LON, 0, 1.0, 3.66);
+        assertNotNull(m);
+        assertEquals(250, m.toStopBarM, 1);
+    }
+
+    @Test
+    public void ignoresWrongDirectionPastTheStopBarAndFarAway() {
+        assertNull(DriveLogic.match(lanes(), LAT - 50 * M, LON, 180, 1.0, 3.66)); // driving away
+        assertNull(DriveLogic.match(lanes(), LAT + 20 * M, LON, 0, 1.0, 3.66));   // already through
+        assertNull(DriveLogic.match(lanes(), LAT - 50 * M, LON + 40 * LON_M, 0, 1.0, 3.66)); // another street
+        assertNull(DriveLogic.match(lanes(), LAT - 400 * M, LON, 0, 1.0, 3.66)); // too far out
+    }
+
+    @Test
+    public void describesCountdowns() {
+        assertEquals("green, yellow in 13 s", DriveLogic.describe('G', 12.2, 12.2));
+        assertEquals("yellow, red in 3 s", DriveLogic.describe('y', 2.5, -1));
+        assertEquals("red, green in 13–26 s", DriveLogic.describe('R', 12.1, 25.5));
+        assertEquals("no data", DriveLogic.describe('U', -1, -1));
+        assertEquals("red, green in ?", DriveLogic.describe('R', -1, -1));
+    }
+
+    @Test
+    public void phasesPutCurrentFirstAndRotateEndedPhaseToTheBottom() {
+        // NB/SB straight green now; EB/WB left in 30 s; EB/WB straight in 31 s (same phase); NB left in 60 s
+        List<DriveLogic.GroupNow> now = List.of(
+                new DriveLogic.GroupNow(2, 'G', 20, 20), new DriveLogic.GroupNow(6, 'G', 20, 25),
+                new DriveLogic.GroupNow(3, 'R', 30, 30), new DriveLogic.GroupNow(4, 'R', 31, 40),
+                new DriveLogic.GroupNow(5, 'R', 60, 60), new DriveLogic.GroupNow(9, 'U', -1, -1));
+        List<DriveLogic.Phase> p = DriveLogic.phases(now);
+        assertEquals(4, p.size());
+        assertEquals(true, p.get(0).current);
+        assertEquals(2, p.get(0).groups.size());
+        assertEquals(2, p.get(1).groups.size());   // 3 and 4 join (1 s apart)
+        assertEquals(30, p.get(1).startS, 1e-9);
+        assertEquals(5, p.get(2).groups.get(0).group);
+        assertEquals(9, p.get(3).groups.get(0).group); // no data last
+
+        // a moment later the straight phase has ended: 2 and 6 are red for a whole cycle
+        List<DriveLogic.GroupNow> later = List.of(
+                new DriveLogic.GroupNow(2, 'R', 150, 150), new DriveLogic.GroupNow(6, 'R', 150, 160),
+                new DriveLogic.GroupNow(3, 'G', 15, 15), new DriveLogic.GroupNow(4, 'R', 1, 10),
+                new DriveLogic.GroupNow(5, 'R', 40, 40));
+        List<DriveLogic.Phase> q = DriveLogic.phases(later);
+        assertEquals(3, q.get(0).groups.get(0).group);              // current on top
+        assertEquals(2, q.get(q.size() - 1).groups.get(0).group);   // ended phase at the bottom
+    }
+}

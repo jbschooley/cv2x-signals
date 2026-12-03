@@ -1,0 +1,147 @@
+package dev.local.v2xcapture;
+
+import android.content.Context;
+import android.graphics.Canvas;
+import android.graphics.Color;
+import android.graphics.Paint;
+import android.graphics.Path;
+import android.view.View;
+import java.util.ArrayList;
+import java.util.List;
+
+/**
+ * Schematic of one intersection from its MAP lanes, rotated so the driver's approach comes from
+ * the bottom of the screen. Ingress lanes are coloured by their signal state.
+ */
+final class ApproachView extends View {
+    static final double RADIUS_M = 40; // half the view's shorter side covers this many metres
+    static final float CENTER_Y = 0.42f; // intersection a bit above centre: more of the approach shows
+
+    /** A lane to draw. points: lat/lon pairs, points[0] at the intersection. */
+    static final class DrawLane {
+        boolean ingress, mine;
+        int group = -1;
+        String movements = ""; // S/L/R/U letters this lane allows
+        double[][] points;
+    }
+
+    interface StateLookup { char state(int group); }
+
+    private List<DrawLane> lanes = new ArrayList<>();
+    private double refLat, refLon, upBearing, laneWidthM = 3.66;
+    private double posLat = Double.NaN, posLon;
+    private String message = "";
+    private StateLookup states = g -> 'U';
+
+    private final Paint lanePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint outline = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint stopBar = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint glyph = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint text = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint me = new Paint(Paint.ANTI_ALIAS_FLAG);
+
+    ApproachView(Context c) {
+        super(c);
+        lanePaint.setStyle(Paint.Style.STROKE);
+        lanePaint.setStrokeCap(Paint.Cap.BUTT);
+        outline.setStyle(Paint.Style.STROKE);
+        outline.setColor(Color.WHITE);
+        stopBar.setColor(Color.WHITE);
+        stopBar.setStrokeWidth(5f);
+        glyph.setColor(Color.WHITE);
+        glyph.setTextAlign(Paint.Align.CENTER);
+        glyph.setFakeBoldText(true);
+        text.setColor(Color.LTGRAY);
+        text.setTextAlign(Paint.Align.CENTER);
+        text.setTextSize(48f);
+        me.setColor(Color.rgb(30, 110, 255));
+        setBackgroundColor(Color.rgb(25, 25, 28));
+    }
+
+    /** Show an intersection; upBearing = the driver's travel direction (compass degrees). */
+    void show(List<DrawLane> lanes, double refLat, double refLon, double upBearing, double laneWidthM,
+              double posLat, double posLon, StateLookup states) {
+        this.lanes = lanes;
+        this.refLat = refLat; this.refLon = refLon; this.upBearing = upBearing; this.laneWidthM = laneWidthM;
+        this.posLat = posLat; this.posLon = posLon; this.states = states;
+        message = "";
+        invalidate();
+    }
+
+    void showMessage(String msg) {
+        lanes = new ArrayList<>();
+        message = msg;
+        invalidate();
+    }
+
+    /** Screen x/y for a lat/lon: rotate so upBearing points up, scale, centre. */
+    private float[] project(double lat, double lon, float scale) {
+        double[] en = DriveLogic.enu(refLat, refLon, lat, lon);
+        double t = Math.toRadians(upBearing);
+        double x = en[0] * Math.cos(t) - en[1] * Math.sin(t);
+        double y = en[0] * Math.sin(t) + en[1] * Math.cos(t);
+        return new float[]{(float) (getWidth() / 2.0 + x * scale), (float) (getHeight() * CENTER_Y - y * scale)};
+    }
+
+    @Override
+    protected void onDraw(Canvas c) {
+        super.onDraw(c);
+        if (lanes.isEmpty()) {
+            c.drawText(message, getWidth() / 2f, getHeight() / 2f, text);
+            return;
+        }
+        float scale = (float) (Math.min(getWidth(), getHeight()) / 2.0 / RADIUS_M);
+        float laneW = (float) (laneWidthM * scale * 0.9);
+        // egress first, then other ingress, then the driver's lanes on top
+        for (int pass = 0; pass < 3; pass++) {
+            for (DrawLane l : lanes) {
+                int p = !l.ingress ? 0 : l.mine ? 2 : 1;
+                if (p != pass) continue;
+                Path path = new Path();
+                for (int i = 0; i < l.points.length; i++) {
+                    float[] s = project(l.points[i][0], l.points[i][1], scale);
+                    if (i == 0) path.moveTo(s[0], s[1]); else path.lineTo(s[0], s[1]);
+                }
+                lanePaint.setStrokeWidth(laneW);
+                lanePaint.setColor(l.ingress ? IntersectionsActivity.color(states.state(l.group)) : Color.rgb(70, 70, 75));
+                if (l.mine) {
+                    outline.setStrokeWidth(laneW + 8);
+                    c.drawPath(path, outline);
+                }
+                c.drawPath(path, lanePaint);
+                if (l.ingress) drawStopBarAndArrows(c, l, scale, laneW);
+            }
+        }
+        if (!Double.isNaN(posLat)) {
+            float[] s = project(posLat, posLon, scale);
+            // further out than the diagram shows: pin the arrow to the bottom edge
+            s[0] = Math.max(30, Math.min(getWidth() - 30, s[0]));
+            s[1] = Math.max(40, Math.min(getHeight() - 30, s[1]));
+            Path a = new Path();
+            a.moveTo(s[0], s[1] - 34); a.lineTo(s[0] + 24, s[1] + 26); a.lineTo(s[0], s[1] + 14); a.lineTo(s[0] - 24, s[1] + 26);
+            a.close();
+            c.drawPath(a, me);
+        }
+    }
+
+    private void drawStopBarAndArrows(Canvas c, DrawLane l, float scale, float laneW) {
+        float[] s0 = project(l.points[0][0], l.points[0][1], scale);
+        float[] s1 = project(l.points[1][0], l.points[1][1], scale);
+        // travel direction on screen: from upstream (s1) to the stop bar (s0)
+        float angle = (float) Math.toDegrees(Math.atan2(s0[0] - s1[0], -(s0[1] - s1[1])));
+        c.save();
+        c.translate(s0[0], s0[1]);
+        c.rotate(angle);
+        c.drawLine(-laneW / 2, 0, laneW / 2, 0, stopBar);
+        if (!l.movements.isEmpty()) { // icons just upstream of the stop bar, pointing along the lane
+            long n = l.movements.chars().distinct().count(); // icons side by side in one lane width
+            int size = Math.max(12, Math.round(laneW * 0.85f / Math.max(1f, n * 0.6f)));
+            MovementIcon icon = new MovementIcon(l.movements, size, Color.WHITE);
+            icon.setBounds(-icon.getIntrinsicWidth() / 2, Math.round(laneW * 0.4f),
+                    icon.getIntrinsicWidth() / 2, Math.round(laneW * 0.4f) + size);
+            icon.draw(c);
+        }
+        c.restore();
+    }
+
+}

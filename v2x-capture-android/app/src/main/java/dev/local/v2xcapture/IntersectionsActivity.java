@@ -1,0 +1,527 @@
+package dev.local.v2xcapture;
+
+import android.Manifest;
+import android.app.Activity;
+import android.content.pm.PackageManager;
+import android.graphics.Color;
+import android.graphics.Typeface;
+import android.location.LocationListener;
+import android.location.LocationManager;
+import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.text.SpannableStringBuilder;
+import android.text.Spanned;
+import android.text.style.ForegroundColorSpan;
+import android.text.style.StyleSpan;
+import android.view.WindowManager;
+import android.widget.Button;
+import android.widget.LinearLayout;
+import android.widget.ScrollView;
+import android.widget.TextView;
+import java.io.IOException;
+import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
+import java.text.SimpleDateFormat;
+import java.util.ArrayList;
+import java.util.Date;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.TimeZone;
+import java.util.TreeMap;
+import org.json.JSONArray;
+import org.json.JSONException;
+import org.json.JSONObject;
+
+/**
+ * Drive screen: the intersection being approached, drawn from J2735 MAP and rotated so the driver
+ * comes from the bottom, the driver's own light with its countdown, and every signal group of that
+ * intersection. Position is phone GPS, or a simulated drive (Sim) through the sample intersections.
+ * SPaT today is a replay of UDOT's published Orem samples; live data needs the C-V2X decoder.
+ */
+public class IntersectionsActivity extends Activity {
+    private static final int TICK_MS = 100;
+    private static final double SIM_SPEED_MPS = 15.6;     // ~35 mph
+    private static final double SIM_RIGHT_OFFSET_M = 5.5; // right of the road centre, in a lane
+
+    /** One intersection from intersections.json. */
+    private static final class Ix {
+        int id;
+        String name;
+        double lat, lon, laneWidthM;
+        double radiusM; // centre to the farthest stop bar: the area you're "in" the intersection
+        final List<ApproachView.DrawLane> drawLanes = new ArrayList<>();
+        /** signal group -> what it controls, e.g. "SB straight+right, NB right" */
+        final Map<Integer, String> groupLabels = new TreeMap<>();
+        /** signal group -> direction of travel (NB/EB/SB/WB) -> movement letters, e.g. 2 -> {NB: "SR"} */
+        final Map<Integer, Map<String, String>> groupMoves = new TreeMap<>();
+    }
+
+    private final Handler ui = new Handler(Looper.getMainLooper());
+    private final Map<Integer, Ix> intersections = new LinkedHashMap<>();
+    private final List<DriveLogic.Lane> ingressLanes = new ArrayList<>();
+    private ApproachView view;
+    private TextView title, list;
+    private LinearLayout movementBar;
+    private String barKey = "";
+    private Button playButton, speedButton, simButton;
+    private SpatReplay replay;
+    private long clockMs;
+    private boolean playing = true;
+    private int speed = 1;
+
+    private LocationManager locations;
+    private boolean sim;
+    private DriveLogic.Match held; // last approach matched, kept while driving through the intersection
+    private double heldBearing;    // travel direction on that approach: the diagram stays oriented to it
+    private double posLat = Double.NaN, posLon, posHeading, posAccuracy, posSpeed;
+    private final List<double[]> simRoute = new ArrayList<>();
+    private long simStartClock;
+
+    @Override
+    protected void onCreate(Bundle b) {
+        super.onCreate(b);
+        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        locations = getSystemService(LocationManager.class);
+
+        LinearLayout col = new LinearLayout(this);
+        col.setOrientation(LinearLayout.VERTICAL);
+        col.setBackgroundColor(Color.rgb(25, 25, 28));
+        LinearLayout bar = new LinearLayout(this);
+        playButton = button(bar, v -> { playing = !playing; updateButtons(); });
+        speedButton = button(bar, v -> { speed = speed == 1 ? 4 : speed == 4 ? 16 : 1; updateButtons(); });
+        simButton = button(bar, v -> setSim(!sim));
+        title = new TextView(this);
+        title.setTextSize(15);
+        title.setTextColor(Color.LTGRAY);
+        title.setPadding(24, 8, 24, 8);
+        title.setSingleLine(true); // fixed height: long names get "…" instead of pushing the layout down
+        title.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        movementBar = new LinearLayout(this);
+        view = new ApproachView(this);
+        list = new TextView(this);
+        list.setTypeface(Typeface.MONOSPACE);
+        list.setTextSize(15);
+        list.setTextColor(Color.LTGRAY);
+        list.setPadding(24, 12, 24, 12);
+        ScrollView scroll = new ScrollView(this);
+        scroll.addView(list);
+        col.addView(bar);
+        col.addView(title);
+        col.addView(movementBar, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT));
+        col.addView(view, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 5));
+        col.addView(scroll, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 4));
+        setContentView(col);
+        updateButtons();
+
+        try {
+            loadIntersections();
+            try (InputStream in = getAssets().open("spat.csv")) { replay = new SpatReplay(in); }
+        } catch (IOException | JSONException e) {
+            title.setText("cannot load data: " + e.getMessage());
+            return;
+        }
+        buildSimRoute();
+        clockMs = replay.startMs();
+        startGps();
+        ui.post(tick);
+    }
+
+    private Button button(LinearLayout bar, android.view.View.OnClickListener l) {
+        Button btn = new Button(this);
+        btn.setAllCaps(false);
+        btn.setOnClickListener(l);
+        bar.addView(btn, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1));
+        return btn;
+    }
+
+    @Override
+    protected void onDestroy() {
+        ui.removeCallbacks(tick);
+        locations.removeUpdates(gps);
+        super.onDestroy();
+    }
+
+    private void updateButtons() {
+        playButton.setText(playing ? "Pause" : "Play");
+        speedButton.setText(speed + "×");
+        simButton.setText(sim ? "Sim on" : "Sim off");
+    }
+
+    // ── position ─────────────────────────────────────────────────────────
+
+    private void setSim(boolean on) {
+        sim = on;
+        posLat = Double.NaN;
+        if (on) { locations.removeUpdates(gps); simStartClock = clockMs; }
+        else startGps();
+        updateButtons();
+    }
+
+    private void startGps() {
+        if (checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(new String[]{Manifest.permission.ACCESS_FINE_LOCATION}, 1);
+            return;
+        }
+        try {
+            locations.requestLocationUpdates(LocationManager.GPS_PROVIDER, 500, 0, gps, Looper.getMainLooper());
+        } catch (SecurityException ignored) { }
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int code, String[] perms, int[] results) {
+        if (results.length > 0 && results[0] == PackageManager.PERMISSION_GRANTED && !sim) startGps();
+    }
+
+    private final LocationListener gps = loc -> {
+        if (sim) return;
+        double[] prev = Double.isNaN(posLat) ? null : new double[]{posLat, posLon};
+        posLat = loc.getLatitude();
+        posLon = loc.getLongitude();
+        posAccuracy = loc.hasAccuracy() ? loc.getAccuracy() : 50;
+        posSpeed = loc.hasSpeed() ? loc.getSpeed() : 0;
+        if (loc.hasBearing() && posSpeed > 1) posHeading = loc.getBearing();
+        else if (prev != null) { // stopped or no bearing: keep the last heading unless clearly moved
+            double[] d = DriveLogic.enu(prev[0], prev[1], posLat, posLon);
+            if (Math.hypot(d[0], d[1]) > 3) posHeading = DriveLogic.bearing(new double[]{0, 0}, d);
+        }
+    };
+
+    /** A route through every intersection centre (south to north), offset into the right-hand lanes. */
+    private void buildSimRoute() {
+        List<double[]> c = new ArrayList<>();
+        for (Ix ix : intersections.values()) c.add(new double[]{ix.lat, ix.lon});
+        if (c.size() < 2) return;
+        c.sort((a, z) -> Double.compare(a[0], z[0]));
+        simRoute.add(extend(c.get(0), c.get(1), -450));
+        simRoute.addAll(c);
+        simRoute.add(extend(c.get(c.size() - 2), c.get(c.size() - 1), 250));
+    }
+
+    /** Point beyond b (or before a when metres < 0) along the a->b direction. */
+    private static double[] extend(double[] a, double[] b, double metres) {
+        double[] d = DriveLogic.enu(a[0], a[1], b[0], b[1]);
+        double len = Math.hypot(d[0], d[1]);
+        double[] base = metres < 0 ? a : b;
+        double k = metres / len;
+        return new double[]{base[0] + d[1] * k / 111320, base[1] + d[0] * k / (111320 * Math.cos(Math.toRadians(a[0])))};
+    }
+
+    private void updateSimPosition() {
+        if (simRoute.size() < 2) return;
+        double travelled = Math.max(0, (clockMs - simStartClock) / 1000.0 * SIM_SPEED_MPS);
+        for (int i = 1; i < simRoute.size(); i++) {
+            double[] a = simRoute.get(i - 1), z = simRoute.get(i);
+            double[] d = DriveLogic.enu(a[0], a[1], z[0], z[1]);
+            double len = Math.hypot(d[0], d[1]);
+            if (travelled <= len || i == simRoute.size() - 1) {
+                double t = Math.min(1, travelled / len);
+                double east = d[0] * t + d[1] / len * SIM_RIGHT_OFFSET_M; // right = heading + 90°
+                double north = d[1] * t - d[0] / len * SIM_RIGHT_OFFSET_M;
+                posLat = a[0] + north / 111320;
+                posLon = a[1] + east / (111320 * Math.cos(Math.toRadians(a[0])));
+                posHeading = DriveLogic.bearing(new double[]{0, 0}, d);
+                posAccuracy = 1.5;
+                posSpeed = t >= 1 ? 0 : SIM_SPEED_MPS;
+                if (t >= 1) simStartClock = clockMs; // loop the route
+                return;
+            }
+            travelled -= len;
+        }
+    }
+
+    // ── data ─────────────────────────────────────────────────────────────
+
+    private void loadIntersections() throws IOException, JSONException {
+        byte[] raw;
+        try (InputStream in = getAssets().open("intersections.json")) { raw = in.readAllBytes(); }
+        JSONArray arr = new JSONArray(new String(raw, StandardCharsets.UTF_8));
+        for (int i = 0; i < arr.length(); i++) {
+            JSONObject o = arr.getJSONObject(i);
+            Ix ix = new Ix();
+            ix.id = o.getInt("id");
+            ix.name = o.getString("name");
+            ix.lat = o.getDouble("lat");
+            ix.lon = o.getDouble("lon");
+            ix.laneWidthM = o.optInt("laneWidthCm", 366) / 100.0;
+            Map<Integer, List<String>> labels = new TreeMap<>();
+            JSONArray ls = o.getJSONArray("lanes");
+            for (int k = 0; k < ls.length(); k++) {
+                JSONObject l = ls.getJSONObject(k);
+                JSONArray pts = l.getJSONArray("points");
+                if (pts.length() < 2) continue;
+                double[][] latlon = new double[pts.length()][];
+                for (int p = 0; p < pts.length(); p++) {
+                    latlon[p] = new double[]{pts.getJSONArray(p).getDouble(0), pts.getJSONArray(p).getDouble(1)};
+                }
+                ApproachView.DrawLane dl = new ApproachView.DrawLane();
+                dl.points = latlon;
+                dl.ingress = l.getBoolean("ingress");
+                JSONArray conn = l.optJSONArray("conn");
+                if (dl.ingress) {
+                    DriveLogic.Lane lane = new DriveLogic.Lane(ix.id, l.getInt("id"), l.optInt("approach"), latlon);
+                    String dir = compass(DriveLogic.bearing(
+                            DriveLogic.enu(ix.lat, ix.lon, latlon[1][0], latlon[1][1]),
+                            DriveLogic.enu(ix.lat, ix.lon, latlon[0][0], latlon[0][1])));
+                    StringBuilder mv = new StringBuilder();
+                    for (int c = 0; conn != null && c < conn.length(); c++) {
+                        int group = conn.getJSONArray(c).getInt(0);
+                        String moves = conn.getJSONArray(c).getString(1);
+                        if (dl.group < 0) dl.group = group;
+                        mv.append(moves);
+                        for (char m : moves.toCharArray()) {
+                            lane.movements.putIfAbsent(m, group);
+                            String label = dir + " " + movementWord(m);
+                            ix.groupMoves.computeIfAbsent(group, x -> new TreeMap<>())
+                                    .merge(dir, String.valueOf(m), (a, z) -> a.contains(z) ? a : a + z);
+                            List<String> g = labels.computeIfAbsent(group, x -> new ArrayList<>());
+                            if (!g.contains(label)) g.add(label);
+                        }
+                    }
+                    dl.movements = mv.toString();
+                    ingressLanes.add(lane);
+                }
+                ix.drawLanes.add(dl);
+            }
+            for (Map.Entry<Integer, List<String>> e : labels.entrySet()) ix.groupLabels.put(e.getKey(), String.join(", ", e.getValue()));
+            for (ApproachView.DrawLane dl : ix.drawLanes) {
+                if (!dl.ingress) continue;
+                double[] en = DriveLogic.enu(ix.lat, ix.lon, dl.points[0][0], dl.points[0][1]);
+                ix.radiusM = Math.max(ix.radiusM, Math.hypot(en[0], en[1]));
+            }
+            intersections.put(ix.id, ix);
+        }
+    }
+
+    private static String compass(double bearing) {
+        return new String[]{"NB", "EB", "SB", "WB"}[(int) Math.round(bearing / 90) % 4];
+    }
+
+    private static String movementWord(char m) {
+        switch (m) {
+            case 'S': return "straight";
+            case 'L': return "left";
+            case 'R': return "right";
+            case 'U': return "U-turn";
+            default: return String.valueOf(m);
+        }
+    }
+
+    // ── tick ─────────────────────────────────────────────────────────────
+
+    private final Runnable tick = new Runnable() {
+        @Override
+        public void run() {
+            if (playing) clockMs += (long) TICK_MS * speed;
+            if (clockMs > replay.endMs()) { clockMs = replay.startMs(); simStartClock = clockMs; } // loop the sample
+            replay.advanceTo(clockMs);
+            if (sim) updateSimPosition();
+            render();
+            ui.postDelayed(this, TICK_MS);
+        }
+    };
+
+    private SpatReplay.Group group(int intersection, int group) {
+        Map<Integer, SpatReplay.Group> ix = replay.state.get(intersection);
+        return ix == null ? null : ix.get(group);
+    }
+
+    private void render() {
+        SimpleDateFormat f = new SimpleDateFormat("MMM d HH:mm:ss", Locale.US);
+        f.setTimeZone(TimeZone.getTimeZone("America/Denver"));
+        String status = f.format(new Date(clockMs)) + "  UDOT replay" + (sim ? " · sim drive" : "")
+                + (Double.isNaN(posLat) ? "" : String.format(Locale.US, "  GPS ±%.0f m  %.0f mph", posAccuracy, posSpeed * 2.237));
+        if (Double.isNaN(posLat)) {
+            show("Waiting for GPS…", Color.rgb(60, 60, 65), null, status);
+            return;
+        }
+        Ix ixNear = null;
+        DriveLogic.Match m = null;
+        if (!intersections.isEmpty()) {
+            Ix any = intersections.values().iterator().next();
+            m = DriveLogic.match(ingressLanes, posLat, posLon, posHeading, posAccuracy, any.laneWidthM);
+            if (m != null) ixNear = intersections.get(m.intersection);
+        }
+        boolean inside = false;
+        if (m != null) { held = m; heldBearing = posHeading; }
+        else if (held != null) {
+            // past the stop bar: keep showing it until we've left the intersection's footprint
+            Ix h = intersections.get(held.intersection);
+            double[] en = DriveLogic.enu(h.lat, h.lon, posLat, posLon);
+            if (Math.hypot(en[0], en[1]) <= h.radiusM + 10) { m = held; ixNear = h; inside = true; }
+            else held = null;
+        }
+        if (m == null || ixNear == null) {
+            show("No signal ahead", Color.rgb(60, 60, 65), null, status);
+            return;
+        }
+        final int ixId = ixNear.id;
+        // mark the driver's lanes and draw
+        List<ApproachView.DrawLane> draw = new ArrayList<>();
+        for (ApproachView.DrawLane dl : ixNear.drawLanes) draw.add(dl);
+        markMine(ixNear, m);
+        view.show(draw, ixNear.lat, ixNear.lon, heldBearing, ixNear.laneWidthM, posLat, posLon, g -> {
+            SpatReplay.Group s = group(ixId, g);
+            return s == null ? 'U' : s.state;
+        });
+
+        title.setText((inside ? "in intersection" : String.format(Locale.US, "%.0f m", m.toStopBarM)) + " · " + ixNear.name);
+        status = (m.lane != null ? "Lane " + m.lane.id : "Lane unknown") + "  ·  " + status;
+        updateMovementBar(ixId, m);
+
+        // phases: one line each, current first, then in the order they turn green
+        String myDir = compass(heldBearing);
+        List<DriveLogic.GroupNow> now = new ArrayList<>();
+        for (Integer gid : ixNear.groupLabels.keySet()) {
+            SpatReplay.Group g = group(ixId, gid);
+            now.add(g == null ? new DriveLogic.GroupNow(gid, 'U', -1, -1)
+                    : new DriveLogic.GroupNow(gid, g.state, SpatReplay.secondsLeft(g, clockMs), SpatReplay.secondsLeftMax(g, clockMs)));
+        }
+        SpannableStringBuilder sb = new SpannableStringBuilder();
+        for (DriveLogic.Phase ph : DriveLogic.phases(now)) {
+            DriveLogic.GroupNow lead = ph.groups.get(0);
+            for (DriveLogic.GroupNow g : ph.groups) if (g.minS >= 0 && (lead.minS < 0 || g.minS < lead.minS)) lead = g;
+            // chip: time until this phase changes (current) or turns green (upcoming)
+            String chip = lead.minS < 0 ? " -- " : String.format(Locale.US, " %3ds ", (long) Math.ceil(ph.current ? lead.minS : ph.startS));
+            int c0 = sb.length();
+            sb.append(chip);
+            sb.setSpan(new android.text.style.BackgroundColorSpan(lead.state == 'U' ? Color.rgb(60, 60, 65) : darker(color(lead.state))),
+                    c0, sb.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            sb.setSpan(new ForegroundColorSpan(Color.WHITE), c0, sb.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            sb.setSpan(new StyleSpan(Typeface.BOLD), c0, sb.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            // movements of the phase, merged by direction of travel: "NB ↑→  SB ↑→"
+            Map<String, String> byDir = new TreeMap<>();
+            Map<String, Boolean> mineDir = new TreeMap<>();
+            for (DriveLogic.GroupNow g : ph.groups) {
+                Map<String, String> mv = ixNear.groupMoves.get(g.group);
+                if (mv == null) continue;
+                for (Map.Entry<String, String> e : mv.entrySet()) {
+                    byDir.merge(e.getKey(), e.getValue(), (a, z) -> a + z);
+                    if (e.getKey().equals(myDir) && m.movements.containsValue(g.group)) mineDir.put(e.getKey(), true);
+                }
+            }
+            for (Map.Entry<String, String> e : byDir.entrySet()) {
+                int d0 = sb.length();
+                boolean mine = mineDir.containsKey(e.getKey());
+                sb.append("  ").append(e.getKey()).append(" ");
+                int i0 = sb.length();
+                sb.append("\uFFFC"); // replaced by the movement icons
+                int px = Math.round(list.getTextSize() * 1.25f);
+                sb.setSpan(new android.text.style.ImageSpan(new MovementIcon(e.getValue(), px,
+                        mine ? Color.WHITE : Color.rgb(150, 150, 155)), android.text.style.DynamicDrawableSpan.ALIGN_CENTER),
+                        i0, sb.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                sb.setSpan(new ForegroundColorSpan(mine ? Color.WHITE : Color.rgb(150, 150, 155)), d0, sb.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                if (mine) sb.setSpan(new StyleSpan(Typeface.BOLD), d0, sb.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            }
+            sb.append("\n\n");
+        }
+        sb.append(status);
+        list.setText(sb);
+    }
+
+    /**
+     * The driver's movements (U, left, straight, right) as cells; movements on the same signal
+     * share a cell, icons in U-L-S-R order. Each cell is coloured by state, with its timer.
+     */
+    private void updateMovementBar(int ixId, DriveLogic.Match m) {
+        List<Integer> groups = new ArrayList<>();
+        Map<Integer, StringBuilder> icons = new LinkedHashMap<>();
+        for (char c : "ULSR".toCharArray()) {
+            Integer g = m.movements.get(c);
+            if (g == null) continue;
+            if (!icons.containsKey(g)) { icons.put(g, new StringBuilder()); groups.add(g); }
+            icons.get(g).append(c);
+        }
+        String key = ixId + ":" + m.approach + ":" + icons;
+        if (!key.equals(barKey)) {
+            barKey = key;
+            movementBar.removeAllViews();
+            for (int i = 0; i < groups.size(); i++) {
+                TextView cell = new TextView(this);
+                cell.setGravity(android.view.Gravity.CENTER);
+                cell.setTextColor(Color.WHITE);
+                cell.setTypeface(Typeface.DEFAULT_BOLD);
+                cell.setTextSize(18);
+                cell.setLines(1);
+                cell.setPadding(8, 12, 8, 12);
+                LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1);
+                lp.setMargins(4, 4, 4, 4);
+                movementBar.addView(cell, lp);
+            }
+        }
+        for (int i = 0; i < groups.size(); i++) {
+            SpatReplay.Group g = group(ixId, groups.get(i));
+            TextView cell = (TextView) movementBar.getChildAt(i);
+            String timer = g == null ? "?" : DriveLogic.secs(SpatReplay.secondsLeft(g, clockMs), SpatReplay.secondsLeftMax(g, clockMs));
+            String mv = icons.get(groups.get(i)).toString();
+            if (!mv.equals(cell.getTag())) { // icons only change with the approach
+                cell.setTag(mv);
+                int px = Math.round(56 * getResources().getDisplayMetrics().density);
+                cell.setCompoundDrawablesWithIntrinsicBounds(null, new MovementIcon(mv, px, Color.WHITE), null, null);
+                cell.setCompoundDrawablePadding(Math.round(4 * getResources().getDisplayMetrics().density));
+            }
+            cell.setText(timer.replace(" s", "s"));
+            cell.setBackgroundColor(g == null ? Color.rgb(60, 60, 65) : darker(color(g.state)));
+        }
+    }
+
+    private void markMine(Ix ix, DriveLogic.Match m) {
+        // the driver's approach: ingress lanes whose stop bar sits on the matched approach
+        for (ApproachView.DrawLane dl : ix.drawLanes) dl.mine = false;
+        for (DriveLogic.Lane l : ingressLanes) {
+            if (l.intersection != ix.id || l.approach != m.approach) continue;
+            if (m.lane != null && l != m.lane) continue;
+            for (ApproachView.DrawLane dl : ix.drawLanes) if (dl.points == l.points) dl.mine = true;
+        }
+    }
+
+    /** No intersection to show: keep every section in place with placeholders. */
+    private void show(String head, int bg, String unused, String status) {
+        title.setText(head);
+        if (!barKey.equals("placeholder")) {
+            barKey = "placeholder";
+            movementBar.removeAllViews();
+            int px = Math.round(56 * getResources().getDisplayMetrics().density);
+            for (char mv : "LSR".toCharArray()) {
+                TextView cell = new TextView(this);
+                cell.setGravity(android.view.Gravity.CENTER);
+                cell.setTextColor(Color.rgb(120, 120, 125));
+                cell.setTypeface(Typeface.DEFAULT_BOLD);
+                cell.setTextSize(18);
+                cell.setLines(1);
+                cell.setPadding(8, 12, 8, 12);
+                cell.setBackgroundColor(Color.rgb(45, 45, 50));
+                cell.setCompoundDrawablesWithIntrinsicBounds(null, new MovementIcon(String.valueOf(mv), px, Color.rgb(90, 90, 95)), null, null);
+                cell.setCompoundDrawablePadding(Math.round(4 * getResources().getDisplayMetrics().density));
+                cell.setText("--");
+                LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1);
+                lp.setMargins(4, 4, 4, 4);
+                movementBar.addView(cell, lp);
+            }
+        }
+        view.showMessage(head);
+        SpannableStringBuilder sb = new SpannableStringBuilder();
+        sb.append("  --  ");
+        sb.setSpan(new android.text.style.BackgroundColorSpan(Color.rgb(45, 45, 50)), 0, sb.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        sb.append("  no phases yet\n\n").append(status);
+        list.setText(sb);
+    }
+
+    private static String cap(String s) { return s.isEmpty() ? s : Character.toUpperCase(s.charAt(0)) + s.substring(1); }
+
+    private static int darker(int c) {
+        return Color.rgb(Color.red(c) * 6 / 10, Color.green(c) * 6 / 10, Color.blue(c) * 6 / 10);
+    }
+
+    static int color(char state) {
+        switch (state) {
+            case 'G': case 'g': return Color.rgb(0, 170, 0);
+            case 'Y': case 'y': case 'f': return Color.rgb(255, 180, 0);
+            case 'R': case 'F': return Color.rgb(220, 0, 0);
+            default: return Color.GRAY;
+        }
+    }
+}

@@ -1,0 +1,28 @@
+# graft's local graph cache — regenerable, not committed (run `graft build`).
+/graft/
+
+# Cohda documentation: Commercial in Confidence, from the registration-only support site
+/cohda-support-docs/
+/cohda-stack-api-docs/
+
+# ETSI/3GPP specs: copyrighted, download from etsi.org (see cv2x-decoder/README.md)
+/cv2x-decoder/specs/
+
+# personal recordings (GPS tracks, phone logs) and the bundle already posted to the V2X2MAP issue
+/drive-captures/
+/issue-bundle*/
+*.zip
+
+# raw UDOT downloads (re-fetch with the queries in udot-samples/README.md); convert.py output lives in the app
+/udot-samples/*.json
+
+# generated
+/cv2x-decoder/out/
+__pycache__/
+*.pyc
+.DS_Store
+build/
+.gradle/
+local.properties
+*.apk
+captures/
