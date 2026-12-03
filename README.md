@@ -11,6 +11,30 @@ with its signal timing.
 | `cv2x-decoder/` | Work-in-progress C-V2X decoder in Python (PSCCH/SCI, PSSCH/turbo) for the raw captures. |
 | `udot-samples/` | Converter for UDOT's public MAP/SPaT data used by the app's replay mode. |
 
+## Getting a receiver ready
+
+The receiver hardware, firmware and flashing are all from V2X2MAP; follow
+[v2x2map.com](https://v2x2map.com/) for the details. In short:
+
+1. **Board:** an ESP32-C5 board supported by V2X2MAP (see the *Receiver* page on
+   [v2x2map.com](https://v2x2map.com/)).
+2. **Flash the firmware** with Peter's web flasher at
+   **[v2x2map.com/flash](https://v2x2map.com/flash/)**:
+   - Use Chrome, Edge or Opera on a computer (it needs Web Serial; Safari, Firefox and phones
+     won't work).
+   - Plug the board in over USB, keep the default version (**2.2.7** at the time of writing;
+     C-V2X needs at least 2.2.2, and C-V2X captures over USB at least 2.2.3), and click
+     **Connect & Flash**. The light goes red while connecting, blinks yellow while writing and
+     turns green when done.
+   - If it can't start on its own, put the board into bootloader mode by hand (on the Seeed XIAO
+     ESP32-C5: hold BOOT, tap RESET, release BOOT), tick "already in bootloader mode" and try
+     again, or use his desktop flasher for macOS/Windows linked from the same page.
+3. **Switch it to C-V2X:** connect once with the V2X2MAP app (Android 1.6.0 or later) and set
+   the region to the US (C-V2X, 5915 MHz). The receiver keeps the mode after a reboot.
+4. **Use these tools:** close the V2X2MAP app first, since a receiver serves one connection
+   at a time. Then record over USB with `esp32-capture/capture.py`, or over Bluetooth (one or
+   more receivers, with GPS) with the Android app in `v2x-capture-android/`.
+
 ## Credits
 
 This project is built entirely on **[V2X2MAP](https://github.com/pit711/V2X2MAP)** by
