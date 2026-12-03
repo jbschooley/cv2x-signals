@@ -1,0 +1,19 @@
+[package]
+name = "cv2x-jni"
+version = "0.1.0"
+edition = "2021"
+description = "JNI binding of the cv2x decoder for the Android app (dev.local.v2xcapture.RustDecoder)"
+license = "MIT"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+cv2x = { path = ".." }
+jni = "0.21"
+
+[profile.release]
+codegen-units = 1
+lto = "fat"
+panic = "unwind"   # catch_unwind below turns a panic into "no messages" instead of aborting the app

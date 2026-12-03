@@ -9,6 +9,10 @@ android {
         versionCode = 1
         versionName = "0.1"
     }
+    // JVM unit tests load the host build of the Rust decoder (cv2x-rs/jni: cargo build --release)
+    testOptions {
+        unitTests.all { it.systemProperty("java.library.path", file("../../cv2x-rs/jni/target/release").absolutePath) }
+    }
     compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
 }
 dependencies {

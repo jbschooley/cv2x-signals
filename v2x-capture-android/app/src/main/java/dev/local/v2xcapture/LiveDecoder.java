@@ -79,20 +79,9 @@ final class LiveDecoder {
     }
 
     private static void decode(ItsqParser.Record rec) {
-        byte[] tb;
-        try {
-            tb = Phy.decode(rec.iq, (int) rec.sampleRate, rec.foffHz);
-        } catch (RuntimeException e) { // one odd capture must not stop the drive
-            return;
-        }
-        if (tb == null) return;
-        decoded.incrementAndGet();
-        List<JSONObject> msgs;
-        try {
-            msgs = J2735.decode(tb, java.time.Year.now(java.time.ZoneOffset.UTC).getValue());
-        } catch (J2735.Stop e) {
-            return; // WSA, BSM etc.
-        }
+        int year = java.time.Year.now(java.time.ZoneOffset.UTC).getValue();
+        List<JSONObject> msgs = RustDecoder.AVAILABLE ? decodeRust(rec, year) : decodeJava(rec, year);
+        if (msgs == null) return;
         for (JSONObject o : msgs) {
             synchronized (LiveDecoder.class) {
                 if (listener == null) return;
@@ -110,6 +99,38 @@ final class LiveDecoder {
                 }
                 listener.onMessage(o);
             }
+        }
+    }
+
+    /** The shared Rust decoder: null when nothing decoded or on error. */
+    private static List<JSONObject> decodeRust(ItsqParser.Record rec, int year) {
+        String json = RustDecoder.decode(rec.iq, (int) rec.sampleRate, rec.foffHz, year);
+        if (json == null) return null;
+        decoded.incrementAndGet();
+        try {
+            org.json.JSONArray a = new org.json.JSONArray(json);
+            List<JSONObject> out = new java.util.ArrayList<>(a.length());
+            for (int i = 0; i < a.length(); i++) out.add(a.getJSONObject(i));
+            return out;
+        } catch (JSONException e) {
+            return null;
+        }
+    }
+
+    /** Fallback when the native library didn't load. shortcut: delete once Rust has run on real drives. */
+    private static List<JSONObject> decodeJava(ItsqParser.Record rec, int year) {
+        byte[] tb;
+        try {
+            tb = Phy.decode(rec.iq, (int) rec.sampleRate, rec.foffHz);
+        } catch (RuntimeException e) { // one odd capture must not stop the drive
+            return null;
+        }
+        if (tb == null) return null;
+        decoded.incrementAndGet();
+        try {
+            return J2735.decode(tb, year);
+        } catch (J2735.Stop e) {
+            return null; // WSA, BSM etc.
         }
     }
 

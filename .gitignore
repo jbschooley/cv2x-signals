@@ -29,3 +29,4 @@ captures/
 
 # Rust build output
 /cv2x-rs/target/
+/cv2x-rs/jni/target/
