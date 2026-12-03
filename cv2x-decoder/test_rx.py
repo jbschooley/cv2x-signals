@@ -1,7 +1,10 @@
 """Regression test on real MK6 captures: SCI and transport block CRCs must pass."""
+import os
 import itsq, rx
 
-MK6 = "/Users/jacob/Projects/v2x/issue-bundle/mk6-controlled/usb_acme_20B_mcs0_10s.bin"
+# a local MK6 recording (not in the repo): MK6_CAPTURE, else the bundle next to the repo checkout
+MK6 = os.environ.get("MK6_CAPTURE") or os.path.join(os.path.dirname(os.path.abspath(__file__)), "..",
+                                                    "issue-bundle", "mk6-controlled", "usb_acme_20B_mcs0_10s.bin")
 
 for rec in list(itsq.records(MK6))[:3]:
     r = rx.receive_sci(rec)

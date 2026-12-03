@@ -40,3 +40,25 @@ Decodes LTE-V2X (3GPP Rel-14, transmission mode 3/4) PSCCH and PSSCH from the ES
 ## Results
 
 See the summary at the end of the session report; numbers are reproduced by the `run_*.py` scripts.
+
+## Step 4: transport block → J2735 (`l2.py`, `run_l2.py`)
+
+`python fetch_asn1.sh` once (ETSI DSRC/CDD ASN.1, BSD-3-Clause, kept out of git), then
+`python run_l2.py` parses every `out/tb_*.csv` into `out/msgs_*.jsonl`. `python l2.py` runs the
+self-tests.
+
+Layers as found on UDOT RSUs (each checked against the spec, lengths validated):
+
+| Layer | Bytes on the air | Notes |
+|---|---|---|
+| MAC (36.321 6.1.6) | `30` SRC(3) `aaaaaa` | V=3, DST `aaaaaa` on every RSU TB |
+| MAC subheaders | `23 81 5c` `1f` | LCID 3, F=1, 15-bit L; then padding (LCID 31) |
+| RLC UM (36.322) | 1 byte | FI=0, E=0, 5-bit SN |
+| PDCP SLRB (36.323 6.2.10) | `60 0000 0000` | SDU type 011 non-IP, no ciphering |
+| non-IP type (24.386 7.1) | `01` | V2X message family 1 = IEEE 1609 |
+| WSMP (1609.3) | `03 00 8002 814f` | v3, TPID 0, PSID p-encoded 0x8002 (= 0x82), 2-byte length |
+| 1609.2 (COER) | `03 81 00 40 03 80 81e7` | signedData → unsecuredData; signature not verified |
+| J2735 MessageFrame (UPER) | messageId 19/18 | SPAT/MapData decoded with the ETSI DSRC modules |
+
+PSID 0x8007 (0x87) messages are 1609.3 WAVE Service Advertisements (17 bytes, advertising PSID
+0x8002); they are labelled `WSA` and not decoded further.
