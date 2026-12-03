@@ -8,23 +8,25 @@ use crate::F;
 
 /// 36.211 7.2 pseudo-random (Gold) sequence of length `n`.
 pub fn gold(c_init: u32, n: usize) -> Vec<u8> {
+    gold_iter(c_init).take(n).collect()
+}
+
+/// The same sequence as `gold`, streamed (no buffer).
+pub fn gold_iter(c_init: u32) -> impl Iterator<Item = u8> {
     // two 31-bit LFSRs as shift registers: x1 starts at 1, x2 at c_init, both advanced Nc = 1600 times
     let (mut x1, mut x2) = (1u32, c_init & 0x7fff_ffff);
-    let step = |x1: &mut u32, x2: &mut u32| {
-        let n1 = (*x1 ^ (*x1 >> 3)) & 1;
-        let n2 = (*x2 ^ (*x2 >> 1) ^ (*x2 >> 2) ^ (*x2 >> 3)) & 1;
-        *x1 = (*x1 >> 1) | (n1 << 30);
-        *x2 = (*x2 >> 1) | (n2 << 30);
+    let mut step = move || {
+        let c = ((x1 ^ x2) & 1) as u8;
+        let n1 = (x1 ^ (x1 >> 3)) & 1;
+        let n2 = (x2 ^ (x2 >> 1) ^ (x2 >> 2) ^ (x2 >> 3)) & 1;
+        x1 = (x1 >> 1) | (n1 << 30);
+        x2 = (x2 >> 1) | (n2 << 30);
+        c
     };
     for _ in 0..1600 {
-        step(&mut x1, &mut x2);
+        step();
     }
-    let mut c = Vec::with_capacity(n);
-    for _ in 0..n {
-        c.push(((x1 ^ x2) & 1) as u8);
-        step(&mut x1, &mut x2);
-    }
-    c
+    core::iter::repeat_with(step)
 }
 
 /// CRC polynomial: (length, generator without the top bit).
@@ -176,9 +178,9 @@ pub fn cc_rate_match(d: &[Vec<u8>; 3], e: usize) -> Vec<u8> {
 // ── 36.212 5.2.2.8 channel interleaver (no control info) ─────────────────────
 
 /// Transmission order -> coded order: vectors of `qm` values written row-wise, read column-wise.
-pub fn deinterleave(v: &[F], qm: usize, cmux: usize) -> Vec<F> {
+pub fn deinterleave<T: Copy + Default>(v: &[T], qm: usize, cmux: usize) -> Vec<T> {
     let rmux = v.len() / qm / cmux;
-    let mut out = vec![0 as F; v.len()];
+    let mut out = vec![T::default(); v.len()];
     for c in 0..cmux {
         for r in 0..rmux {
             let (src, dst) = ((c * rmux + r) * qm, (r * cmux + c) * qm);

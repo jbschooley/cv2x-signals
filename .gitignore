@@ -30,3 +30,6 @@ captures/
 # Rust build output
 /cv2x-rs/target/
 /cv2x-rs/jni/target/
+/cv2x-esp-bench/target/
+# full-flash backups of the receivers (V2X2MAP firmware + device settings): never commit
+/esp32-backup/

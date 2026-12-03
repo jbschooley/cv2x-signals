@@ -23,7 +23,7 @@ pub fn tbs(mcs: u32, nprb: usize) -> Option<usize> {
     TBS.get(i)?.get(nprb.checked_sub(1)?).map(|&v| v as usize)
 }
 
-fn qpp_params(k: usize) -> Option<(usize, usize)> {
+pub(crate) fn qpp_params(k: usize) -> Option<(usize, usize)> {
     QPP.iter().find(|q| q.0 as usize == k).map(|q| (q.1 as usize, q.2 as usize))
 }
 
@@ -203,7 +203,7 @@ pub fn turbo_decode(d: &[Vec<F>; 3], iters: usize, crc_poly: Poly) -> Vec<u8> {
 
 // ── rate matching (5.1.4.1) ──────────────────────────────────────────────────
 
-const PERM_TC: [usize; 32] = [0, 16, 8, 24, 4, 20, 12, 28, 2, 18, 10, 26, 6, 22, 14, 30, 1, 17, 9, 25, 5, 21, 13, 29, 3, 19, 11, 27, 7, 23, 15, 31];
+pub(crate) const PERM_TC: [usize; 32] = [0, 16, 8, 24, 4, 20, 12, 28, 2, 18, 10, 26, 6, 22, 14, 30, 1, 17, 9, 25, 5, 21, 13, 29, 3, 19, 11, 27, 7, 23, 15, 31];
 
 /// Rate-matched positions as indices into the flattened `[3][D]` coded bits.
 pub fn rate_match_index(d: usize, f: usize, e: usize, rv: usize) -> Vec<usize> {
@@ -241,7 +241,7 @@ pub fn rate_match_index(d: usize, f: usize, e: usize, rv: usize) -> Vec<usize> {
     out
 }
 
-fn e_sizes(g: usize, qm: usize, c: usize) -> Vec<usize> {
+pub(crate) fn e_sizes(g: usize, qm: usize, c: usize) -> Vec<usize> {
     let gp = g / qm;
     let gr = gp % c;
     (0..c).map(|r| if r + gr < c { qm * (gp / c) } else { qm * gp.div_ceil(c) }).collect()

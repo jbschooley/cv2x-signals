@@ -197,7 +197,10 @@ fn mix(x: &mut [F], f: f64, fs: f64) {
 /// One subframe found in a capture.
 pub struct Subframe {
     pub nfft: usize,
-    k: isize,
+    pub k: isize,
+    pub conj: bool,
+    pub fs: u32,
+    pub foff_hz: i32,
     fs2: f64,
     x: Vec<F>,
     sym_pos: [isize; 14],
@@ -228,7 +231,7 @@ impl Subframe {
             sym_cp[l] = c;
             pos += c + n;
         }
-        let mut sf = Subframe { nfft, k, fs2, x, sym_pos, sym_cp, cp_metric: 0.0, cfo: 0.0, t0cp: 0, t0: 0, cache: BTreeMap::new(), ffts: 0 };
+        let mut sf = Subframe { nfft, k, conj, fs, foff_hz, fs2, x, sym_pos, sym_cp, cp_metric: 0.0, cfo: 0.0, t0cp: 0, t0: 0, cache: BTreeMap::new(), ffts: 0 };
         sf.timing(pos);
         sf
     }
@@ -630,7 +633,7 @@ pub fn sci_fields(s: &[u8; 32]) -> [u32; 6] {
     [f(0, 3), f(3, 4), f(7, 6), f(13, 4), f(17, 5), f(22, 1)]
 }
 
-fn pssch_dmrs(nx: u32, nssf: usize, msc: usize, relative: bool) -> Option<[Vec<F>; 4]> {
+pub(crate) fn pssch_dmrs(nx: u32, nssf: usize, msc: usize, relative: bool) -> Option<[Vec<F>; 4]> {
     let (fss, ncs) = ((nx as usize / 16) % 30, (nx as usize / 2) % 8);
     let ns: [usize; 4] = core::array::from_fn(|m| if relative { m } else { 4 * nssf + m });
     let fgh = lte::group_hop_fgh(nx, &ns);
@@ -644,8 +647,69 @@ fn pssch_dmrs(nx: u32, nssf: usize, msc: usize, relative: bool) -> Option<[Vec<F
     Some(d)
 }
 
+/// Everything a scheduled (SPS) capture of the same transmission would already know from an earlier
+/// SCI: where the subframe starts, the frequency correction, the PSSCH allocation and the codec
+/// parameters. Lets `fx::decode_known` skip the blind search.
+#[derive(Clone, Debug)]
+pub struct Sched {
+    pub fs: u32,
+    pub foff_hz: i32,
+    pub conj: bool,
+    pub nfft: usize,
+    /// integer subcarrier shift (`Subframe::k`) and the fractional CFO estimated by CP correlation
+    pub k: isize,
+    pub cfo: f64,
+    /// subframe start in resampled samples, and the integer frequency offset of the PSCCH search
+    pub t0: isize,
+    pub delta: isize,
+    pub kch0: isize,
+    pub msc: usize,
+    pub qm: usize,
+    /// transport block size in bits
+    pub a: usize,
+    pub nx: u32,
+    pub dmrs_nssf: usize,
+    pub dmrs_rel: bool,
+    pub nssf: usize,
+    pub rv: usize,
+    pub alias: i32,
+}
+
 /// Transport block bytes for a decoded SCI, or None.
 pub fn decode_pssch(r: &mut Sci, t: &mut Tables) -> Option<Vec<u8>> {
+    decode_pssch_sched(r, t).map(|(tb, _)| tb)
+}
+
+/// `decode_pssch`, also returning the parameters that decoded it.
+pub fn decode_pssch_sched(r: &mut Sci, t: &mut Tables) -> Option<(Vec<u8>, Sched)> {
+    let (base, dm, nssfs, rvs) = pssch_plan(r, t)?;
+    let sf = &r.sf;
+    let (kch0, msc, qm, a, nx, delta) = (base.kch0, base.msc, base.qm, base.a, base.nx, base.delta);
+    for alias in [0, 1, -1] {
+        let zs = equalize(sf, kch0, msc, &dm, delta, alias)?;
+        let llr = demod(&zs, msc, qm, t);
+        for nssf in nssfs.clone() {
+            let mut l2 = llr.clone();
+            descramble(&mut l2, nx.wrapping_mul(1 << 14).wrapping_add(nssf as u32 * (1 << 9)).wrapping_add(510));
+            let l2 = lte::deinterleave(&l2, qm, 10);
+            for rv in rvs {
+                if let Some(bits) = turbo::decode_tb(&l2, a, qm, rv, 8) {
+                    let mut tb = vec![0u8; a / 8];
+                    for (i, &b) in bits.iter().enumerate() {
+                        tb[i / 8] |= b << (7 - i % 8);
+                    }
+                    return Some((tb, Sched { nssf, rv, alias, ..base }));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// The PSSCH decode setup shared by the f32 and fixed-point receivers: allocation, MCS, DMRS
+/// (nssf by differential correlation), and the scrambling-nssf and rv candidates to try.
+#[allow(clippy::type_complexity)]
+pub fn pssch_plan(r: &mut Sci, t: &mut Tables) -> Option<(Sched, [Vec<F>; 4], core::ops::RangeInclusive<usize>, [usize; 2])> {
     r.sf.set_t0(r.t0);
     r.sf.prepare(&DATA_SYMS, t);
     r.sf.prepare(&DMRS_SYMS, t);
@@ -700,23 +764,7 @@ pub fn decode_pssch(r: &mut Sci, t: &mut Tables) -> Option<Vec<u8>> {
     let dm = pssch_dmrs(nx, best_nssf, msc, best_rel)?;
     let rvs = if f[5] == 0 { [0, 2] } else { [2, 0] };
     let nssfs = if best_rel { 0..=9 } else { best_nssf..=best_nssf }; // scrambling needs nssf
-    for alias in [0, 1, -1] {
-        let zs = equalize(sf, kch0, msc, &dm, delta, alias)?;
-        let llr = demod(&zs, msc, qm, t);
-        for nssf in nssfs.clone() {
-            let mut l2 = llr.clone();
-            descramble(&mut l2, nx.wrapping_mul(1 << 14).wrapping_add(nssf as u32 * (1 << 9)).wrapping_add(510));
-            let l2 = lte::deinterleave(&l2, qm, 10);
-            for rv in rvs {
-                if let Some(bits) = turbo::decode_tb(&l2, a, qm, rv, 8) {
-                    let mut tb = vec![0u8; a / 8];
-                    for (i, &b) in bits.iter().enumerate() {
-                        tb[i / 8] |= b << (7 - i % 8);
-                    }
-                    return Some(tb);
-                }
-            }
-        }
-    }
-    None
+    let base = Sched { fs: sf.fs, foff_hz: sf.foff_hz, conj: sf.conj, nfft: sf.nfft, k: sf.k, cfo: sf.cfo, t0: r.t0, delta,
+        kch0, msc, qm, a, nx, dmrs_nssf: best_nssf, dmrs_rel: best_rel, nssf: best_nssf, rv: rvs[0], alias: 0 };
+    Some((base, dm, nssfs, rvs))
 }

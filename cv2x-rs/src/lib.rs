@@ -16,6 +16,7 @@ extern crate alloc;
 pub mod itsq;
 pub mod l2;
 pub mod lte;
+pub mod fx;
 pub mod num;
 pub mod phy;
 pub mod sci_fx;

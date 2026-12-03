@@ -1,0 +1,18 @@
+[package]
+name = "cv2x-esp-bench"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+cv2x = { path = "../cv2x-rs", default-features = false, features = ["iram"] }
+esp-hal = { version = "1.2.3", features = ["esp32c5"] }
+esp-bootloader-esp-idf = { version = "0.6", features = ["esp32c5"] }
+esp-println = { version = "0.18", features = ["esp32c5"] }
+esp-alloc = { version = "0.11", default-features = false, features = ["compat", "esp32c5"] }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+debug = 2
