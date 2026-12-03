@@ -117,6 +117,7 @@ public class MainActivity extends Activity {
             bytes += value.length;
             Location fix = lastFix;
             for (ItsqParser.Record r : parser.feed(value)) {
+                LiveDecoder.offer(r); // decoded only while the drive view is in phone mode
                 if (lastSeq >= 0 && r.seq != lastSeq + 1) gaps++;
                 lastSeq = r.seq;
                 count++;

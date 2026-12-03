@@ -56,18 +56,21 @@ final class SpatReplay {
     /** Apply every message sent up to clockMs. Going backwards restarts from the beginning. */
     void advanceTo(long clockMs) {
         if (next > 0 && clockMs < times[next - 1]) { next = 0; state.clear(); }
-        for (; next < times.length && times[next] <= clockMs; next++) {
-            Map<Integer, Group> ix = state.computeIfAbsent(ids[next], k -> new HashMap<>());
-            for (String g : groups[next].split("\\|")) {
-                String[] p = g.split(":", -1);
-                if (p.length < 4) continue;
-                Group s = ix.computeIfAbsent(Integer.parseInt(p[0]), k -> new Group());
-                s.state = p[1].isEmpty() ? 'U' : p[1].charAt(0);
-                s.minEnd = p[2].isEmpty() ? -1 : Integer.parseInt(p[2]);
-                s.maxEnd = p[3].isEmpty() ? -1 : Integer.parseInt(p[3]);
-                s.nowTenths = nows[next];
-                s.rowTimeMs = times[next];
-            }
+        for (; next < times.length && times[next] <= clockMs; next++) apply(times[next], ids[next], nows[next], groups[next]);
+    }
+
+    /** Apply one SPaT message (same fields as a spat.csv row), e.g. one received live. */
+    void apply(long timeMs, int intersection, int nowTenths, String groupList) {
+        Map<Integer, Group> ix = state.computeIfAbsent(intersection, k -> new HashMap<>());
+        for (String g : groupList.split("\\|")) {
+            String[] p = g.split(":", -1);
+            if (p.length < 4) continue;
+            Group s = ix.computeIfAbsent(Integer.parseInt(p[0]), k -> new Group());
+            s.state = p[1].isEmpty() ? 'U' : p[1].charAt(0);
+            s.minEnd = p[2].isEmpty() ? -1 : Integer.parseInt(p[2]);
+            s.maxEnd = p[3].isEmpty() ? -1 : Integer.parseInt(p[3]);
+            s.nowTenths = nowTenths;
+            s.rowTimeMs = timeMs;
         }
     }
 

@@ -66,7 +66,15 @@ public class IntersectionsActivity extends Activity {
     private TextView title, list;
     private LinearLayout movementBar;
     private String barKey = "";
-    private Button playButton, speedButton, simButton;
+    private Button playButton, speedButton, simButton, dataButton;
+    // "live" = decoded on the laptop as we drive, "phone" = decoded on this phone, "drive_" = our earlier drive, "" = UDOT sample
+    private String dataPrefix = "live";
+    static final int LIVE_PORT = 9123;     // laptop: adb reverse tcp:9123 tcp:9123, then cv2x-decoder/live.py
+    private volatile boolean liveConnected;
+    private volatile long liveMessages, liveLastMs;
+    private int lastSpatIx = -1;   // intersection of the latest live SPaT
+    private long lastSpatMs;
+    private Thread liveThread;
     private SpatReplay replay;
     private long clockMs;
     private boolean playing = true;
@@ -93,6 +101,11 @@ public class IntersectionsActivity extends Activity {
         playButton = button(bar, v -> { playing = !playing; updateButtons(); });
         speedButton = button(bar, v -> { speed = speed == 1 ? 4 : speed == 4 ? 16 : 1; updateButtons(); });
         simButton = button(bar, v -> setSim(!sim));
+        dataButton = button(bar, v -> {
+            dataPrefix = dataPrefix.equals("live") ? "phone" : dataPrefix.equals("phone") ? "drive_" : dataPrefix.equals("drive_") ? "" : "live";
+            loadDataset();
+            updateButtons();
+        });
         title = new TextView(this);
         title.setTextSize(15);
         title.setTextColor(Color.LTGRAY);
@@ -117,17 +130,49 @@ public class IntersectionsActivity extends Activity {
         setContentView(col);
         updateButtons();
 
+        if (!loadDataset()) return;
+        startGps();
+        ui.post(tick);
+    }
+
+    /** (Re)load MAP + SPaT for the selected dataset and restart the replay. */
+    private boolean loadDataset() {
+        intersections.clear();
+        ingressLanes.clear();
+        simRoute.clear();
+        held = null;
+        barKey = "";
+        LiveDecoder.stop(this);
+        liveMessages = 0;
+        liveLastMs = 0;
+        if (isLive()) {
+            try {
+                replay = new SpatReplay(new java.io.ByteArrayInputStream("t_ms,intersection,now_tenths,groups\n".getBytes(StandardCharsets.UTF_8)));
+            } catch (IOException e) {
+                return false; // can't happen: in-memory header only
+            }
+            try { // MAPs decoded earlier (geometry rarely changes): the bundled seed, then this phone's own
+                loadIntersections("maps_cache.json");
+                JSONArray saved = LiveDecoder.savedMaps(savedMapFile());
+                for (int i = 0; i < saved.length(); i++) addIntersection(saved.getJSONObject(i));
+            } catch (IOException | JSONException ignored) { }
+            buildSimRoute();
+            simStartClock = System.currentTimeMillis();
+            if (isLaptop()) startLive();
+            else LiveDecoder.start(this, savedMapFile(), o -> ui.post(() -> applyLive(o)));
+            return true;
+        }
         try {
-            loadIntersections();
-            try (InputStream in = getAssets().open("spat.csv")) { replay = new SpatReplay(in); }
+            loadIntersections(dataPrefix + "intersections.json");
+            try (InputStream in = getAssets().open(dataPrefix + "spat.csv")) { replay = new SpatReplay(in); }
         } catch (IOException | JSONException e) {
             title.setText("cannot load data: " + e.getMessage());
-            return;
+            return false;
         }
         buildSimRoute();
         clockMs = replay.startMs();
-        startGps();
-        ui.post(tick);
+        simStartClock = clockMs;
+        return true;
     }
 
     private Button button(LinearLayout bar, android.view.View.OnClickListener l) {
@@ -138,8 +183,66 @@ public class IntersectionsActivity extends Activity {
         return btn;
     }
 
+    /** Live data, from the laptop or decoded on this phone. */
+    private boolean isLive() { return dataPrefix.equals("live") || dataPrefix.equals("phone"); }
+
+    private boolean isLaptop() { return dataPrefix.equals("live"); }
+
+    private java.io.File savedMapFile() { return new java.io.File(getFilesDir(), "maps_cache.json"); }
+
+    private String liveStatus() {
+        if (!isLaptop()) {
+            String age = liveLastMs == 0 ? "none yet" : ((System.currentTimeMillis() - liveLastMs) / 1000) + " s ago";
+            return String.format(Locale.US, "  PHONE · %d msgs, last %s · decoded %d/%d captures, %d skipped",
+                    liveMessages, age, LiveDecoder.decoded.get(), LiveDecoder.captures.get(), LiveDecoder.dropped.get());
+        }
+        if (!liveConnected) return "  LIVE · waiting for laptop";
+        String age = liveLastMs == 0 ? "none yet" : ((System.currentTimeMillis() - liveLastMs) / 1000) + " s ago";
+        return "  LIVE · " + liveMessages + " msgs, last " + age;
+    }
+
+    /** Reads decoded MAP/SPaT lines from the laptop (over adb reverse) until we leave live mode. */
+    private void startLive() {
+        if (liveThread != null && liveThread.isAlive()) return;
+        liveThread = new Thread(() -> {
+            while (isLaptop() && !isDestroyed()) {
+                try (java.net.Socket sock = new java.net.Socket("127.0.0.1", LIVE_PORT);
+                     java.io.BufferedReader in = new java.io.BufferedReader(
+                             new java.io.InputStreamReader(sock.getInputStream(), StandardCharsets.UTF_8))) {
+                    liveConnected = true;
+                    for (String line; isLaptop() && (line = in.readLine()) != null; ) {
+                        JSONObject o = new JSONObject(line);
+                        ui.post(() -> applyLive(o));
+                    }
+                } catch (IOException | JSONException e) {
+                    // laptop not there yet, or the cable was unplugged: retry
+                }
+                liveConnected = false;
+                try { Thread.sleep(2000); } catch (InterruptedException e) { return; }
+            }
+        }, "live");
+        liveThread.setDaemon(true);
+        liveThread.start();
+    }
+
+    private void applyLive(JSONObject o) {
+        if (!isLive()) return;
+        try {
+            if (o.has("map")) addIntersection(o.getJSONObject("map"));
+            if (o.has("spat")) {
+                JSONObject p = o.getJSONObject("spat");
+                replay.apply(p.getLong("t"), p.getInt("id"), p.getInt("now"), p.getString("groups"));
+                lastSpatIx = p.getInt("id");
+                lastSpatMs = System.currentTimeMillis();
+            }
+            liveMessages++;
+            liveLastMs = System.currentTimeMillis();
+        } catch (JSONException ignored) { }
+    }
+
     @Override
     protected void onDestroy() {
+        LiveDecoder.stop(this);
         ui.removeCallbacks(tick);
         locations.removeUpdates(gps);
         super.onDestroy();
@@ -149,6 +252,7 @@ public class IntersectionsActivity extends Activity {
         playButton.setText(playing ? "Pause" : "Play");
         speedButton.setText(speed + "×");
         simButton.setText(sim ? "Sim on" : "Sim off");
+        dataButton.setText(isLaptop() ? "Live" : isLive() ? "Phone" : dataPrefix.isEmpty() ? "UDOT" : "My drive");
     }
 
     // ── position ─────────────────────────────────────────────────────────
@@ -235,65 +339,69 @@ public class IntersectionsActivity extends Activity {
 
     // ── data ─────────────────────────────────────────────────────────────
 
-    private void loadIntersections() throws IOException, JSONException {
+    private void loadIntersections(String asset) throws IOException, JSONException {
         byte[] raw;
-        try (InputStream in = getAssets().open("intersections.json")) { raw = in.readAllBytes(); }
+        try (InputStream in = getAssets().open(asset)) { raw = in.readAllBytes(); }
         JSONArray arr = new JSONArray(new String(raw, StandardCharsets.UTF_8));
-        for (int i = 0; i < arr.length(); i++) {
-            JSONObject o = arr.getJSONObject(i);
-            Ix ix = new Ix();
-            ix.id = o.getInt("id");
-            ix.name = o.getString("name");
-            ix.lat = o.getDouble("lat");
-            ix.lon = o.getDouble("lon");
-            ix.laneWidthM = o.optInt("laneWidthCm", 366) / 100.0;
-            Map<Integer, List<String>> labels = new TreeMap<>();
-            JSONArray ls = o.getJSONArray("lanes");
-            for (int k = 0; k < ls.length(); k++) {
-                JSONObject l = ls.getJSONObject(k);
-                JSONArray pts = l.getJSONArray("points");
-                if (pts.length() < 2) continue;
-                double[][] latlon = new double[pts.length()][];
-                for (int p = 0; p < pts.length(); p++) {
-                    latlon[p] = new double[]{pts.getJSONArray(p).getDouble(0), pts.getJSONArray(p).getDouble(1)};
-                }
-                ApproachView.DrawLane dl = new ApproachView.DrawLane();
-                dl.points = latlon;
-                dl.ingress = l.getBoolean("ingress");
-                JSONArray conn = l.optJSONArray("conn");
-                if (dl.ingress) {
-                    DriveLogic.Lane lane = new DriveLogic.Lane(ix.id, l.getInt("id"), l.optInt("approach"), latlon);
-                    String dir = compass(DriveLogic.bearing(
-                            DriveLogic.enu(ix.lat, ix.lon, latlon[1][0], latlon[1][1]),
-                            DriveLogic.enu(ix.lat, ix.lon, latlon[0][0], latlon[0][1])));
-                    StringBuilder mv = new StringBuilder();
-                    for (int c = 0; conn != null && c < conn.length(); c++) {
-                        int group = conn.getJSONArray(c).getInt(0);
-                        String moves = conn.getJSONArray(c).getString(1);
-                        if (dl.group < 0) dl.group = group;
-                        mv.append(moves);
-                        for (char m : moves.toCharArray()) {
-                            lane.movements.putIfAbsent(m, group);
-                            String label = dir + " " + movementWord(m);
-                            ix.groupMoves.computeIfAbsent(group, x -> new TreeMap<>())
-                                    .merge(dir, String.valueOf(m), (a, z) -> a.contains(z) ? a : a + z);
-                            List<String> g = labels.computeIfAbsent(group, x -> new ArrayList<>());
-                            if (!g.contains(label)) g.add(label);
-                        }
+        for (int i = 0; i < arr.length(); i++) addIntersection(arr.getJSONObject(i));
+    }
+
+    /** Add or replace one intersection (J2735 MAP in the app's format), from assets or received live. */
+    private void addIntersection(JSONObject o) throws JSONException {
+        int replacing = o.getInt("id");
+        ingressLanes.removeIf(l -> l.intersection == replacing);
+        Ix ix = new Ix();
+        ix.id = o.getInt("id");
+        ix.name = o.getString("name");
+        ix.lat = o.getDouble("lat");
+        ix.lon = o.getDouble("lon");
+        ix.laneWidthM = o.optInt("laneWidthCm", 366) / 100.0;
+        Map<Integer, List<String>> labels = new TreeMap<>();
+        JSONArray ls = o.getJSONArray("lanes");
+        for (int k = 0; k < ls.length(); k++) {
+            JSONObject l = ls.getJSONObject(k);
+            JSONArray pts = l.getJSONArray("points");
+            if (pts.length() < 2) continue;
+            double[][] latlon = new double[pts.length()][];
+            for (int p = 0; p < pts.length(); p++) {
+                latlon[p] = new double[]{pts.getJSONArray(p).getDouble(0), pts.getJSONArray(p).getDouble(1)};
+            }
+            ApproachView.DrawLane dl = new ApproachView.DrawLane();
+            dl.points = latlon;
+            dl.ingress = l.getBoolean("ingress");
+            JSONArray conn = l.optJSONArray("conn");
+            if (dl.ingress) {
+                DriveLogic.Lane lane = new DriveLogic.Lane(ix.id, l.getInt("id"), l.optInt("approach"), latlon);
+                String dir = compass(DriveLogic.bearing(
+                        DriveLogic.enu(ix.lat, ix.lon, latlon[1][0], latlon[1][1]),
+                        DriveLogic.enu(ix.lat, ix.lon, latlon[0][0], latlon[0][1])));
+                StringBuilder mv = new StringBuilder();
+                for (int c = 0; conn != null && c < conn.length(); c++) {
+                    int group = conn.getJSONArray(c).getInt(0);
+                    String moves = conn.getJSONArray(c).getString(1);
+                    if (dl.group < 0) dl.group = group;
+                    mv.append(moves);
+                    for (char m : moves.toCharArray()) {
+                        lane.movements.putIfAbsent(m, group);
+                        String label = dir + " " + movementWord(m);
+                        ix.groupMoves.computeIfAbsent(group, x -> new TreeMap<>())
+                                .merge(dir, String.valueOf(m), (a, z) -> a.contains(z) ? a : a + z);
+                        List<String> g = labels.computeIfAbsent(group, x -> new ArrayList<>());
+                        if (!g.contains(label)) g.add(label);
                     }
-                    dl.movements = mv.toString();
-                    ingressLanes.add(lane);
                 }
-                ix.drawLanes.add(dl);
+                dl.movements = mv.toString();
+                ingressLanes.add(lane);
             }
-            for (Map.Entry<Integer, List<String>> e : labels.entrySet()) ix.groupLabels.put(e.getKey(), String.join(", ", e.getValue()));
-            for (ApproachView.DrawLane dl : ix.drawLanes) {
-                if (!dl.ingress) continue;
-                double[] en = DriveLogic.enu(ix.lat, ix.lon, dl.points[0][0], dl.points[0][1]);
-                ix.radiusM = Math.max(ix.radiusM, Math.hypot(en[0], en[1]));
-            }
-            intersections.put(ix.id, ix);
+            ix.drawLanes.add(dl);
         }
+        for (Map.Entry<Integer, List<String>> e : labels.entrySet()) ix.groupLabels.put(e.getKey(), String.join(", ", e.getValue()));
+        for (ApproachView.DrawLane dl : ix.drawLanes) {
+            if (!dl.ingress) continue;
+            double[] en = DriveLogic.enu(ix.lat, ix.lon, dl.points[0][0], dl.points[0][1]);
+            ix.radiusM = Math.max(ix.radiusM, Math.hypot(en[0], en[1]));
+        }
+        intersections.put(ix.id, ix);
     }
 
     private static String compass(double bearing) {
@@ -315,9 +423,12 @@ public class IntersectionsActivity extends Activity {
     private final Runnable tick = new Runnable() {
         @Override
         public void run() {
-            if (playing) clockMs += (long) TICK_MS * speed;
-            if (clockMs > replay.endMs()) { clockMs = replay.startMs(); simStartClock = clockMs; } // loop the sample
-            replay.advanceTo(clockMs);
+            if (isLive()) clockMs = System.currentTimeMillis(); // live SPaT is applied as it arrives
+            else {
+                if (playing) clockMs += (long) TICK_MS * speed;
+                if (clockMs > replay.endMs()) { clockMs = replay.startMs(); simStartClock = clockMs; } // loop the sample
+                replay.advanceTo(clockMs);
+            }
             if (sim) updateSimPosition();
             render();
             ui.postDelayed(this, TICK_MS);
@@ -332,7 +443,7 @@ public class IntersectionsActivity extends Activity {
     private void render() {
         SimpleDateFormat f = new SimpleDateFormat("MMM d HH:mm:ss", Locale.US);
         f.setTimeZone(TimeZone.getTimeZone("America/Denver"));
-        String status = f.format(new Date(clockMs)) + "  UDOT replay" + (sim ? " · sim drive" : "")
+        String status = f.format(new Date(clockMs)) + (isLive() ? liveStatus() : dataPrefix.isEmpty() ? "  UDOT replay" : "  replay of our drive") + (sim ? " · sim drive" : "")
                 + (Double.isNaN(posLat) ? "" : String.format(Locale.US, "  GPS ±%.0f m  %.0f mph", posAccuracy, posSpeed * 2.237));
         if (Double.isNaN(posLat)) {
             show("Waiting for GPS…", Color.rgb(60, 60, 65), null, status);
@@ -355,6 +466,13 @@ public class IntersectionsActivity extends Activity {
             else held = null;
         }
         if (m == null || ixNear == null) {
+            // live SPaT from an intersection we can't place (no MAP yet): show its phases anyway
+            if (isLive() && lastSpatIx >= 0 && !intersections.containsKey(lastSpatIx)
+                    && System.currentTimeMillis() - lastSpatMs < 30000) {
+                show("Signal " + lastSpatIx + " (no map yet)", Color.rgb(60, 60, 65), null, status);
+                list.setText(spatOnly(lastSpatIx, status));
+                return;
+            }
             show("No signal ahead", Color.rgb(60, 60, 65), null, status);
             return;
         }
@@ -476,6 +594,29 @@ public class IntersectionsActivity extends Activity {
             if (m.lane != null && l != m.lane) continue;
             for (ApproachView.DrawLane dl : ix.drawLanes) if (dl.points == l.points) dl.mine = true;
         }
+    }
+
+    /** Phases of an intersection we have SPaT but no MAP for: signal group numbers only. */
+    private CharSequence spatOnly(int ixId, String status) {
+        Map<Integer, SpatReplay.Group> st = replay.state.get(ixId);
+        List<DriveLogic.GroupNow> now = new ArrayList<>();
+        if (st != null) for (Map.Entry<Integer, SpatReplay.Group> e : new TreeMap<>(st).entrySet()) {
+            SpatReplay.Group g = e.getValue();
+            now.add(new DriveLogic.GroupNow(e.getKey(), g.state, SpatReplay.secondsLeft(g, clockMs), SpatReplay.secondsLeftMax(g, clockMs)));
+        }
+        SpannableStringBuilder sb = new SpannableStringBuilder();
+        for (DriveLogic.Phase ph : DriveLogic.phases(now)) {
+            DriveLogic.GroupNow lead = ph.groups.get(0);
+            String chip = lead.minS < 0 ? " -- " : String.format(Locale.US, " %3ds ", (long) Math.ceil(ph.current ? lead.minS : ph.startS));
+            int c0 = sb.length();
+            sb.append(chip);
+            sb.setSpan(new android.text.style.BackgroundColorSpan(darker(color(lead.state))), c0, sb.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            sb.setSpan(new ForegroundColorSpan(Color.WHITE), c0, sb.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            sb.append("  groups");
+            for (DriveLogic.GroupNow g : ph.groups) sb.append(" ").append(String.valueOf(g.group));
+            sb.append("\n\n");
+        }
+        return sb.append(status);
     }
 
     /** No intersection to show: keep every section in place with placeholders. */
