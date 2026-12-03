@@ -3,6 +3,15 @@
 Last updated 2026-12-03. Running log of what works, how to run it, the numbers to compare against,
 and what's next. Update it whenever one of those changes.
 
+## Handoff
+
+- **Product target.** One readily available ESP32-C5 with an internal antenna and a phone. At an unfamiliar intersection, acquire a complete MAP and fresh SPaT over the air before the stop bar. Test with an empty MAP cache and no OpenTrafficMap lookup. Use both available C5 boards for development, and use the internal board alone for the product check.
+- **Where reception falls short.** V2X2MAP 2.2.7 already tracks periodic bursts. Its firmware can suppress repeat candidates within 250 ms, conditionally limits large captures with a 2.5 s cooldown, and can evict records under queue pressure. Across 12,636 saved records, the median window was 0.984 ms, the median gap was 266 ms, and delivered I/Q occupied 0.29% of elapsed time. In the paired drive, the host record counts matched the receivers’ successful send counts. Bandwidth selection accounted for far more firmware rejections than the output queues in that run. These figures do not establish a fraction of all transmissions received. [Firmware analysis](../esp32-capture/espsoup/README.md#where-v2x2map-227-loses-coverage)
+- **Live MAP is the priority.** The full corpus yielded SPaT from 33 intersections and MAP from 17. In the paired drive, one site’s first MAP arrived 51–73 seconds after its first SPaT. All 104 decoded MAP vectors used wide allocations. Prioritize full-band, subframe-aligned windows and consecutive subframes for segmented messages. Cache and OpenTrafficMap can improve startup where usable geometry already exists.
+- **Firmware installed.** The V2X2MAP public tree predates its C-V2X path. The prototype built from Peter’s public ESPsoup code is flashed on the external-antenna C5. The internal-antenna C5 remains the 2.2.7 baseline. The prototype captures 1.6 ms at 20 MS/s on 5915 MHz and emits USB `ITSQ`. A five-second desk test delivered 98 CRC-valid records (19.4/s) with zero capture failures and 1,252 windows skipped while the USB buffer was full. An 80-window offline replay preserved 10 original MAP blocks byte-for-byte, lost one and recovered one additional block. Intersection reception remains untested. [Build instructions and evidence](../esp32-capture/espsoup/README.md) · [Local flash bundle](../esp32-capture/espsoup/build/espsoup-cv2x-esp32c5.zip)
+- **Decoder available.** The scheduled fixed-point decoder now stores soft bits only for received symbols. The widest MAP’s peak scratch fell from 51,230 to 48,926 bytes in Mac replay. It matched 2,049 of 2,051 reference transport blocks and decoded 104 MAPs. All 20 Rust tests passed and the ESP32 benchmark cross-built. On-board latency and combined firmware RAM still need measuring. Blind SCI averaged about 1 second per capture in the earlier hardware benchmark.
+- **Next measurement.** Park at the same broadcasting intersection and run the stock and prototype firmware on the two C5s, then swap firmware across boards. Keep antennas and placement fixed and use the same host decoder. Compare time to first complete live MAP, SPaT update gaps and the firmware counters. The paired stock drive showed similar peak SNR (31 internal, 32 external), a higher reported noise floor on the external board, and more decoded SPaT on the external board (127 vs. 98). Use the crossover to control for those board differences. The test requires no Cohda.
+
 ## What works
 
 - **Reception:** V2X2MAP ESP32-C5 receivers (firmware 2.2.7, C-V2X mode, 5915 MHz / channel 183)
@@ -49,9 +58,10 @@ and what's next. Update it whenever one of those changes.
 
 ## Open problems
 
-- **Capture coverage** (biggest limit): ~1.5–3 random 1 ms snapshots/s; most messages never
-  captured; MAPs rare. Fixes need the receiver firmware source (scheduled/SPS-aware capture,
-  subframe-aligned and allocation-sized captures, back-to-back captures for split messages).
+- **Capture coverage** (biggest limit): ~1.5–3 delivered 1 ms snapshots/s. V2X2MAP 2.2.7 already
+  tracks periodic bursts and applies candidate and bandwidth filters. The public ESPsoup prototype
+  gives us a baseline for testing subframe alignment, full-band capture and back-to-back windows.
+  See the [firmware findings](../esp32-capture/espsoup/README.md).
 - **Bluetooth bandwidth** if capture rate rises: decode on the ESP32 and send messages, not I/Q.
 - **ESP32-C5 has no FPU** (RV32IMAC; confirmed from Espressif's TRM and the chip's misa register),
   so on-chip decoding must be fixed-point.
@@ -62,12 +72,70 @@ and what's next. Update it whenever one of those changes.
   transmissions in memory (int8 LLRs, one code block at a time), and timing the fixed-point SCI
   decode on chip. Uses the test board with a verified full-flash backup (kept outside the repo).
 
+### On-chip results (2026-12-03, uncommitted in cv2x-rs/src/{fx,sci_fx,lte,lib}.rs, cv2x-esp-bench)
+
+- Known-timing fixed-point decode on the ESP32-C5: SPaT 45–50 ms, 13–21 KB heap; MAP (432 subcarriers)
+  ~101 ms, ~55 KB total (borderline); widest MAP 275 ms, ~87 KB (doesn't fit beside the firmware).
+  All on-chip outputs byte-identical to the Mac; Mac parity 2,049 of 2,051 TBs, 0 disagreements.
+- Fully fixed-point SCI on chip: ~0.44 s per capture with an SCI (1.0 s mean over all), 41 KB heap;
+  SCI rate −1.02% vs f32 on all recordings.
+- Test board restored to V2X2MAP 2.2.7 afterwards.
+
+### Scheduled decoder heap
+
+- The scheduled decoder now allocates soft bits only for symbols present in the I/Q window. Rate dematching restores zero-valued erasures at the original positions, including the guard symbol, and advances through its circular buffer without a remainder per entry.
+- In the 2,051-vector Mac replay, peak decoder scratch for the widest MAP allocation fell from 51,230 to 48,926 bytes (2,304 bytes saved). For 432-subcarrier MAP it fell from 33,150 to 31,422 bytes. The replay matched 2,049 reference transport blocks byte-for-byte and decoded 104 MAPs. Scratch excludes the capture buffer and prepared per-flow tables. Mean replay time went from 0.403 to 0.422 ms in these runs.
+- The updated ESP32-C5 benchmark cross-builds. The earlier board measurements above still apply to the earlier decoder build. Run the benchmark on hardware to measure updated latency and total RAM use.
+
+## One-receiver coverage
+
+The target is one ESP32-C5 and a phone that can acquire both MAP geometry and live SPaT over the
+air at a previously unseen intersection. Evaluate coverage with an empty MAP cache and no
+OpenTrafficMap lookup. Cached geometry and eventual OpenTrafficMap coverage can shorten startup
+where a matching entry exists. Use fresh SPaT for live phases and countdowns.
+
+In the same 167-second recording past two UDOT intersections, each stock C5 decoded MAP and SPaT
+from both sites. The built-in antenna produced 98 SPaT and 8 MAP messages, and the external antenna
+produced 127 SPaT and 8 MAP messages. Only 10 SPaT timestamps, matched by intersection and broadcast
+time, were seen by both. Median gaps between updates ranged from 0.46 to 1.00 s by site and receiver.
+The longest observed gap between successive updates from one site was 15.44 s. Neither receiver
+provides a complete record of what the sites transmitted.
+
+In a replay using only over-the-air MAPs, the first MAP arrived 50.5 s after the first SPaT on the
+external-antenna receiver at one site and 73.1 s after on the built-in receiver. At the other site
+the delays were 13.0 s and 4.2 s, respectively. The full drive corpus yielded SPaT from 33
+intersections and a MAP from only 17. In its 104 decoded MAP vectors, each allocation occupied
+432 to 1,152 subcarriers. Faster live MAP acquisition needs full-band windows aligned to LTE
+subframes and capture of successive subframes when a MAP is segmented across them.
+
+Over the shared 165-second statistics interval, the built-in and external antennas logged 3,843 and
+857 firmware candidate hits, respectively. They recorded 2,743 and 426 `cvnoband` rejections, and
+only 1 and 3 `cvqdrop` events. The receivers counted 416 and 357 successful sends, exactly matching
+the host record counts over their respective statistics intervals. These counters point to candidate
+selection and bandwidth filtering as the first place to improve in this run. Candidate hits can
+include noise or multiple detections of the same transmission.
+
+The internal-antenna C5 is the product baseline for cost and availability. Use both boards for
+development. At the strongest event in the paired drive, the firmware reported SNR of 31 on the
+internal board and 32 on the external board, with a higher signal level on the external board.
+The external board also had a higher `cvfloor` in all 34 paired readings at the same gain
+setting. That supports the noise-floor explanation for the similar strongest-event SNR. The
+external board delivered more SPaT in this drive, while both acquired MAP at both sites. These
+are firmware estimates from two boards on one route. Antenna equivalence at the edge of coverage
+still needs a controlled comparison.
+
 ## Next steps
 
-1. Finish and prove the on-ESP32 decoder (above), then merge it into the receiver firmware once the
-   source is available (V2X2MAP issue #20 asks for it).
-2. Ground-truth drive with the Cohda MK6 (once its antenna adapters arrive) next to both ESP32s to
-   measure the ESP32s' miss rate per intersection.
-3. Offline-first MAP cache improvements (key by regulator + id + rounded reference point, raw bytes,
-   revision, content hash); OpenTrafficMap sharing only after its maintainers agree.
+1. Bench the ESPsoup capture prototype at a known broadcasting intersection with both C5s. Run
+   stock on one and the prototype on the other, then swap the firmware across boards while
+   keeping each board's antenna and position fixed. Use the same host decoder, start with no MAP
+   in each run, and compare time to first complete MAP, SPaT update gaps, and valid messages per
+   minute. Keep the firmware counters to explain changes. For the product check, use the internal
+   board by itself and record whether each approach acquires MAP and fresh SPaT before the stop bar.
+2. Finish the on-ESP32 decoder and connect it to the proven capture path so the receiver can send
+   decoded messages over Bluetooth. Use the prototype measurements to choose which capture and
+   decode stages need to run on the chip.
+3. Keep cache and eventual OpenTrafficMap lookup as optional accelerators after proving live MAP
+   acquisition. Key cached geometry by regulator, intersection ID, rounded reference point and
+   revision. OpenTrafficMap sharing depends on its maintainers agreeing.
 4. iOS app on the same Rust core (C ABI or UniFFI).

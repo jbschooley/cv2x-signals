@@ -245,6 +245,34 @@ pub fn dmrs(u: usize, msc: usize, ncs: usize) -> Option<Vec<F>> {
     Some(r)
 }
 
+/// `dmrs` as exact phases in Q32 turns (no floating point), for the fixed-point receiver.
+pub fn dmrs_turns(u: usize, msc: usize, ncs: usize) -> Option<Vec<u32>> {
+    let (mut nzc, mut q) = (0u64, 0u64);
+    if msc != 24 {
+        if msc < 36 {
+            return None;
+        }
+        let mut z = msc - 1;
+        while !prime(z) {
+            z -= 1;
+        }
+        nzc = z as u64;
+        q = (2 * nzc * (u as u64 + 1) + 31) / 62; // floor(nzc (u+1) / 31 + 1/2)
+    } else if u != 8 {
+        return None;
+    }
+    let turn = |num: u64, den: u64| (((num % den) << 32) + den / 2) / den; // num/den of a turn, rounded
+    Some((0..msc as u64).map(|n| {
+        let base = if msc == 24 {
+            turn((PHI24_U8[n as usize] as i64).rem_euclid(8) as u64, 8) // pi v / 4
+        } else {
+            let m = n % nzc;
+            (1u64 << 32) - turn(q * m * (m + 1), 2 * nzc) // -pi num / nzc
+        };
+        (base + turn(ncs as u64 * n, 12)) as u32
+    }).collect())
+}
+
 /// 36.211 5.5.1.3 group hopping f_gh(ns) for each slot number.
 pub fn group_hop_fgh(n_id_rs: u32, ns: &[usize]) -> Vec<usize> {
     let mx = ns.iter().copied().max().unwrap_or(0);

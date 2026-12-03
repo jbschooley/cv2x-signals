@@ -2,6 +2,7 @@
 """Record raw C-V2X captures (ITSQ records) from a V2X2MAP ESP32-C5 over USB.
 
 Usage:  python3 capture.py [--port /dev/cu.usbmodem1101] [--out captures]
+        python3 capture.py --espsoup       # start the ESPsoup C-V2X capture mode
         python3 capture.py --parse raw.bin      # re-index an existing raw file
 
 Writes, per session folder:
@@ -47,7 +48,7 @@ def parse_file(path):
     return rows
 
 
-def record(port, out):
+def record(port, out, espsoup=False):
     import serial  # pyserial
     sess = os.path.join(out, datetime.now().strftime("%Y%m%d-%H%M%S"))
     os.makedirs(sess)
@@ -60,13 +61,24 @@ def record(port, out):
 
     buf, base, count, last_seq = bytearray(), 0, 0, None
     while True:
+        s = None
         try:
             s = serial.Serial()
             s.port, s.baudrate, s.timeout, s.dtr, s.rts = port, 115200, 0.5, False, False
             s.open()
+            if espsoup:
+                s.write(b"V2XRX\n")
             print(f"{datetime.now():%H:%M:%S} connected to {port}")
-            while True:
-                chunk = s.read(65536)
+            stop_at = None
+            while stop_at is None or time.monotonic() < stop_at:
+                try:
+                    chunk = s.read((s.in_waiting or 1) if espsoup else 65536)
+                except KeyboardInterrupt:
+                    if not espsoup or stop_at is not None:
+                        raise
+                    s.write(b"STOP\n")
+                    stop_at = time.monotonic() + 4
+                    continue
                 if not chunk:
                     continue
                 raw.write(chunk); raw.flush()
@@ -84,12 +96,22 @@ def record(port, out):
                     del buf[:end]; base += end
                 elif len(buf) > 1 << 20:  # no record in 1 MiB: drop all but a tail
                     base += len(buf) - 64; del buf[:-64]
+                if stop_at is not None:
+                    status = buf.find(b"END V2XRX ")
+                    line_end = buf.find(b"\n", status) if status >= 0 else -1
+                    if line_end >= 0:
+                        print(buf[status:line_end].decode("ascii", errors="replace"))
+                        break
+            raise KeyboardInterrupt
         except KeyboardInterrupt:
             print(f"\nstopped: {count} records in {sess}")
             return
         except Exception as e:  # unplugged / port busy: keep retrying, raw data so far is safe
             print(f"{datetime.now():%H:%M:%S} port error: {e}; retrying in 2 s")
             time.sleep(2)
+        finally:
+            if s is not None:
+                s.close()
 
 
 if __name__ == "__main__":
@@ -97,8 +119,9 @@ if __name__ == "__main__":
     ap.add_argument("--port", default="/dev/cu.usbmodem1101")
     ap.add_argument("--out", default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "captures"))
     ap.add_argument("--parse")
+    ap.add_argument("--espsoup", action="store_true", help="start the ESPsoup V2XRX command over USB")
     a = ap.parse_args()
     if a.parse:
         parse_file(a.parse)
     else:
-        record(a.port, a.out)
+        record(a.port, a.out, a.espsoup)

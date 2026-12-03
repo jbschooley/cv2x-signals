@@ -144,9 +144,11 @@ fn main() {
                 Some(_) => disagree += 1,
                 None => known_miss += 1,
             }
-            if vec_out.is_some() && k.as_ref() == Some(&tb) && nvec < vec_n && (nvec % 2 == 0 || s.qm == 4 || tb.len() > 300) {
+            // FX_ALL=1: every known-timing success (the replay set for examples/fx_replay)
+            let all = std::env::var_os("FX_ALL").is_some(); // every f32 success, whether or not fx decodes it
+            if vec_out.is_some() && (all || k.as_ref() == Some(&tb) && (nvec < vec_n && (nvec % 2 == 0 || s.qm == 4 || tb.len() > 300))) {
                 fx::write_vec(&mut vecs, &s, iq, &tb);
-                eprintln!("VEC {nvec}: fs={} nfft={} msc={} qm={} A={} raw={}B tb={}B", s.fs, s.nfft, s.msc, s.qm, s.a, iq.len(), tb.len());
+                if !all { eprintln!("VEC {nvec}: fs={} nfft={} msc={} qm={} A={} raw={}B tb={}B", s.fs, s.nfft, s.msc, s.qm, s.a, iq.len(), tb.len()); }
                 nvec += 1;
             }
         }

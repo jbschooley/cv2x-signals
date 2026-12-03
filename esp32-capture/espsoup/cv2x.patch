@@ -1,0 +1,155 @@
+diff --git a/main/families/c5_c6_c61/c5_opt.h b/main/families/c5_c6_c61/c5_opt.h
+index 8ee1c55..af081fd 100644
+--- a/main/families/c5_c6_c61/c5_opt.h
++++ b/main/families/c5_c6_c61/c5_opt.h
+@@ -23,10 +23,12 @@
+ #include "c5_demod.h"
+ #include "dc_cal.h"
+ #include "parlio_cap.h"
++#include "cv2x_rx.h"
+ 
+ static bool opt_command(char *line) {
+     dm_release_unless_vector(line);
+     if (!strcmp(line, "FWOPT?")) { reply("FWOPT " FWOPT_VERSION " espsoup rx-only C5\n"); return true; }
++    if (!strcmp(line, "V2XRX")) { v2x_run(); return true; }
+     return engine_command(line) || dsp_command(line) || dccal_command(line) || parlio_command(line) ||
+            cont_command(line) || demod_command(line);
+ }
+diff --git a/main/families/c5_c6_c61/c5_opt_caps.h b/main/families/c5_c6_c61/c5_opt_caps.h
+index f99c300..21f0f36 100644
+--- a/main/families/c5_c6_c61/c5_opt_caps.h
++++ b/main/families/c5_c6_c61/c5_opt_caps.h
+@@ -8,7 +8,7 @@
+ #pragma once
+ #define FWOPT_VERSION "0.7.1-dev"
+ #define CAP_MAX_WORDS 32704u   /* BIGCAP: two-half dump, see c5_engine.h */
+-#define C5_OPT_CAPS " BIGCAP CAPT TEMP FREQK FWOPT DDC SPECDB SWEEP STREAM CONT CSPEC CGRID CPKT TUNEM DEMODFM GFSKPKT DCCAL PARLIO VFMCOLOR"
++#define C5_OPT_CAPS " BIGCAP CAPT TEMP FREQK FWOPT DDC SPECDB SWEEP STREAM CONT CSPEC CGRID CPKT TUNEM DEMODFM GFSKPKT DCCAL PARLIO VFMCOLOR V2XRX"
+ #define LIMITS_EXTRA ",\"maxSamples\":32704" \
+     ",\"stream\":{\"hw\":[8000000,10000000,20000000,4000000],\"maxRate\":500000,\"bits\":[8,16],\"block\":8192,\"gapped\":true,\"cont\":true}" \
+     ",\"cspec\":{\"nfft\":[16,256],\"modes\":[\"mean\",\"max\",\"both\"]}" \
+diff --git a/main/families/c5_c6_c61/cv2x_rx.h b/main/families/c5_c6_c61/cv2x_rx.h
+new file mode 100644
+index 0000000..eebdb82
+--- /dev/null
++++ b/main/families/c5_c6_c61/cv2x_rx.h
+@@ -0,0 +1,119 @@
++/* SPDX-License-Identifier: GPL-3.0-or-later */
++#pragma once
++
++#define V2X_MHZ 5915u
++#define V2X_DIVIDER 2u
++#define V2X_SAMPLES 32000u
++#define V2X_HEADER 44u
++
++static int v2x_component(uint32_t word, unsigned shift) {
++    int code = (word >> shift) & 1023u;
++    return (code ^ 512) - 512;
++}
++
++static unsigned v2x_nibble(int value, unsigned shift) {
++    int code = value >> shift;
++    if (code < -8) code = -8;
++    if (code > 7) code = 7;
++    return (unsigned)code & 15u;
++}
++
++/* Keep the RF dump's I/Q orientation and use one scale for both axes. */
++static void v2x_pack(uint32_t *words, unsigned count) {
++    int sum_i = 0, sum_q = 0;
++    unsigned probes = 0;
++    for (unsigned j = 0; j < count; j += 16) {
++        sum_i += v2x_component(words[j], 0);
++        sum_q += v2x_component(words[j], 10);
++        probes++;
++    }
++    int dc_i = sum_i / (int)probes, dc_q = sum_q / (int)probes;
++    unsigned peak = 0;
++    for (unsigned j = 0; j < count; j += 16) {
++        unsigned i = abs(v2x_component(words[j], 0) - dc_i);
++        unsigned q = abs(v2x_component(words[j], 10) - dc_q);
++        if (i > peak) peak = i;
++        if (q > peak) peak = q;
++    }
++    unsigned shift = 0;
++    while (peak > (7u << shift)) shift++;
++
++    uint8_t *out = (uint8_t *)words;
++    for (unsigned j = 0; j < count; j++) {
++        int i = v2x_component(words[j], 0) - dc_i;
++        int q = v2x_component(words[j], 10) - dc_q;
++        out[j] = (v2x_nibble(i, shift) << 4) | v2x_nibble(q, shift);
++    }
++}
++
++static void v2x_put_le(uint8_t *out, uint32_t value, unsigned bytes) {
++    for (unsigned j = 0; j < bytes; j++) out[j] = value >> (8 * j);
++}
++
++static void v2x_header(uint8_t *out, uint32_t seq, uint32_t uptime, uint32_t crc) {
++    memset(out, 0, V2X_HEADER);
++    memcpy(out, "ITSQ", 4);
++    out[4] = V2X_HEADER;
++    out[5] = 1;
++    v2x_put_le(out + 8, seq, 4);
++    v2x_put_le(out + 12, uptime, 4);
++    v2x_put_le(out + 20, V2X_MHZ, 2);
++    out[22] = 1;
++    v2x_put_le(out + 24, hw_rates[V2X_DIVIDER], 4);
++    v2x_put_le(out + 32, V2X_SAMPLES, 2);
++    v2x_put_le(out + 34, V2X_SAMPLES, 2);
++    v2x_put_le(out + 36, crc, 4);
++}
++
++static void v2x_run(void) {
++    if (!ring_open_sz(32768)) {
++        reply("ERR v2x_memory\n");
++        return;
++    }
++    frequency_mhz = V2X_MHZ;
++    c5_khz_offset = 0;
++    c5_tune_method = 4;
++    rx_ready = false;
++    prepare_rx();
++    reply("OK V2XRX\n");
++
++    static uint32_t seq;
++    uint32_t captured = 0, queued = 0, full = 0, failed = 0;
++    unsigned last_tail = 0;
++    int64_t last_progress = esp_timer_get_time();
++    const char *reason = "stop";
++    while (!burst_serial_stop_requested()) {
++        uint32_t elapsed;
++        if (fast_capture(V2X_SAMPLES, V2X_DIVIDER, &elapsed)) {
++            failed++;
++            reason = "capture_error";
++            break;
++        }
++        captured++;
++        seq++;
++        /* shortcut: use the USB budget for unfiltered windows; add a validated burst selector once we have paired RF captures. */
++        if (ring_used() + V2X_HEADER + V2X_SAMPLES <= st_ring_size) {
++            v2x_pack(DUMP_BUF, V2X_SAMPLES);
++            uint8_t header[V2X_HEADER];
++            v2x_header(header, seq, (uint32_t)opt_last_t0, esp_rom_crc32_le(0, (const uint8_t *)DUMP_BUF, V2X_SAMPLES));
++            if (ring_frame((const char *)header, sizeof(header), DUMP_BUF, V2X_SAMPLES)) queued++;
++            else full++;
++        } else {
++            full++;
++        }
++        ring_pump();
++        if (st_tail != last_tail || !ring_used()) last_progress = esp_timer_get_time();
++        last_tail = st_tail;
++        if (esp_timer_get_time() - last_progress > 2000000) {
++            reason = "stalled";
++            break;
++        }
++    }
++
++    ring_close();
++    burst_serial_drain_stop();
++    char status[128];
++    snprintf(status, sizeof(status), "END V2XRX captured=%" PRIu32 " queued=%" PRIu32 " full=%" PRIu32
++             " failed=%" PRIu32 " pending_bytes=%u %s\n", captured, queued, full, failed, ring_used(), reason);
++    reply(status);
++}

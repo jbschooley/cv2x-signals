@@ -63,7 +63,7 @@ impl Decoder {
         if iq.len() < 64 || !(1_000_000..=40_000_000).contains(&sample_rate) {
             return None;
         }
-        sci_fx::receive_sci_fx(iq, sample_rate, foff_hz, &mut self.tables, st)
+        sci_fx::receive_sci_fx(iq, sample_rate, foff_hz, &self.tables, st)
     }
 
     /// One capture -> MAP/SPaT messages (empty if nothing decodes or it's another message type).
