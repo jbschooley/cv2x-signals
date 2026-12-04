@@ -160,6 +160,7 @@ public class IntersectionsActivity extends Activity {
                 JSONArray saved = LiveDecoder.savedMaps(savedMapFile());
                 for (int i = 0; i < saved.length(); i++) addIntersection(saved.getJSONObject(i));
             } catch (IOException | JSONException ignored) { }
+            replay.loadYellows(getPreferences(MODE_PRIVATE).getString("yellows", ""));
             buildSimRoute();
             simStartClock = System.currentTimeMillis();
             LiveDecoder.start(this, savedMapFile(), o -> ui.post(() -> applyLive(o)));
@@ -168,6 +169,7 @@ public class IntersectionsActivity extends Activity {
         try {
             loadIntersections(dataPrefix + "intersections.json");
             try (InputStream in = getAssets().open(dataPrefix + "spat.csv")) { replay = new SpatReplay(in); }
+            replay.loadYellows(getPreferences(MODE_PRIVATE).getString("yellows", ""));
         } catch (IOException | JSONException e) {
             title.setText("cannot load data: " + e.getMessage());
             return false;
@@ -210,6 +212,12 @@ public class IntersectionsActivity extends Activity {
             liveMessages++;
             liveLastMs = System.currentTimeMillis();
         } catch (JSONException ignored) { }
+    }
+
+    @Override
+    protected void onPause() {
+        if (replay != null) getPreferences(MODE_PRIVATE).edit().putString("yellows", replay.yellowsString()).apply();
+        super.onPause();
     }
 
     @Override
@@ -413,6 +421,18 @@ public class IntersectionsActivity extends Activity {
         return ix == null ? null : ix.get(group);
     }
 
+    /** A group as shown now, advanced past its end time if no newer SPaT came (see SpatReplay.now). */
+    private DriveLogic.GroupNow groupNow(int intersection, int group) {
+        SpatReplay.Group g = group(intersection, group);
+        return g == null ? new DriveLogic.GroupNow(group, 'U', -1, -1) : SpatReplay.now(group, g, clockMs);
+    }
+
+    /** Phase list chip: time until this phase changes (current) or turns green; '~' when predicted. */
+    private static String chip(DriveLogic.Phase ph, DriveLogic.GroupNow lead) {
+        String c = lead.minS < 0 ? " -- " : String.format(Locale.US, " %3ds ", (long) Math.ceil(ph.current ? lead.minS : ph.startS));
+        return lead.tentative ? "~" + c.substring(1) : c;
+    }
+
     private void render() {
         SimpleDateFormat f = new SimpleDateFormat("MMM d HH:mm:ss", Locale.US);
         f.setTimeZone(TimeZone.getTimeZone("America/Denver"));
@@ -467,10 +487,7 @@ public class IntersectionsActivity extends Activity {
         List<ApproachView.DrawLane> draw = new ArrayList<>();
         for (ApproachView.DrawLane dl : ixNear.drawLanes) draw.add(dl);
         markMine(ixNear, m);
-        view.show(draw, ixNear.lat, ixNear.lon, heldBearing, ixNear.laneWidthM, posLat, posLon, g -> {
-            SpatReplay.Group s = group(ixId, g);
-            return s == null ? 'U' : s.state;
-        });
+        view.show(draw, ixNear.lat, ixNear.lon, heldBearing, ixNear.laneWidthM, posLat, posLon, g -> groupNow(ixId, g).state);
 
         title.setText((inside ? "in intersection" : String.format(Locale.US, "%.0f m", m.toStopBarM)) + " · " + ixNear.name
                 + (offApproach ? " (nearby)" : ""));
@@ -480,19 +497,13 @@ public class IntersectionsActivity extends Activity {
         // phases: one line each, current first, then in the order they turn green
         String myDir = compass(heldBearing);
         List<DriveLogic.GroupNow> now = new ArrayList<>();
-        for (Integer gid : ixNear.groupLabels.keySet()) {
-            SpatReplay.Group g = group(ixId, gid);
-            now.add(g == null ? new DriveLogic.GroupNow(gid, 'U', -1, -1)
-                    : new DriveLogic.GroupNow(gid, g.state, SpatReplay.secondsLeft(g, clockMs), SpatReplay.secondsLeftMax(g, clockMs)));
-        }
+        for (Integer gid : ixNear.groupLabels.keySet()) now.add(groupNow(ixId, gid));
         SpannableStringBuilder sb = new SpannableStringBuilder();
         for (DriveLogic.Phase ph : DriveLogic.phases(now)) {
             DriveLogic.GroupNow lead = ph.groups.get(0);
             for (DriveLogic.GroupNow g : ph.groups) if (g.minS >= 0 && (lead.minS < 0 || g.minS < lead.minS)) lead = g;
-            // chip: time until this phase changes (current) or turns green (upcoming)
-            String chip = lead.minS < 0 ? " -- " : String.format(Locale.US, " %3ds ", (long) Math.ceil(ph.current ? lead.minS : ph.startS));
             int c0 = sb.length();
-            sb.append(chip);
+            sb.append(chip(ph, lead));
             sb.setSpan(new android.text.style.BackgroundColorSpan(lead.state == 'U' ? Color.rgb(60, 60, 65) : darker(color(lead.state))),
                     c0, sb.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
             sb.setSpan(new ForegroundColorSpan(Color.WHITE), c0, sb.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
@@ -558,9 +569,11 @@ public class IntersectionsActivity extends Activity {
             }
         }
         for (int i = 0; i < groups.size(); i++) {
-            SpatReplay.Group g = group(ixId, groups.get(i));
+            DriveLogic.GroupNow g = groupNow(ixId, groups.get(i));
             TextView cell = (TextView) movementBar.getChildAt(i);
-            String timer = g == null ? "?" : DriveLogic.secs(SpatReplay.secondsLeft(g, clockMs), SpatReplay.secondsLeftMax(g, clockMs));
+            String timer = (g.tentative ? "~" : "") + DriveLogic.secs(g.minS, g.maxS);
+            Integer yellow = replay.yellowTenths.get(ixId + ":" + groups.get(i));
+            if ((g.state == 'G' || g.state == 'g') && yellow != null) timer += String.format(Locale.US, " Y%.0fs", yellow / 10.0); // learned clearance ahead
             String mv = icons.get(groups.get(i)).toString();
             if (!mv.equals(cell.getTag())) { // icons only change with the approach
                 cell.setTag(mv);
@@ -569,7 +582,7 @@ public class IntersectionsActivity extends Activity {
                 cell.setCompoundDrawablePadding(Math.round(4 * getResources().getDisplayMetrics().density));
             }
             cell.setText(timer.replace(" s", "s"));
-            cell.setBackgroundColor(g == null ? Color.rgb(60, 60, 65) : darker(color(g.state)));
+            cell.setBackgroundColor(g.state == 'U' ? Color.rgb(60, 60, 65) : darker(color(g.state)));
         }
     }
 
@@ -588,15 +601,13 @@ public class IntersectionsActivity extends Activity {
         Map<Integer, SpatReplay.Group> st = replay.state.get(ixId);
         List<DriveLogic.GroupNow> now = new ArrayList<>();
         if (st != null) for (Map.Entry<Integer, SpatReplay.Group> e : new TreeMap<>(st).entrySet()) {
-            SpatReplay.Group g = e.getValue();
-            now.add(new DriveLogic.GroupNow(e.getKey(), g.state, SpatReplay.secondsLeft(g, clockMs), SpatReplay.secondsLeftMax(g, clockMs)));
+            now.add(SpatReplay.now(e.getKey(), e.getValue(), clockMs));
         }
         SpannableStringBuilder sb = new SpannableStringBuilder();
         for (DriveLogic.Phase ph : DriveLogic.phases(now)) {
             DriveLogic.GroupNow lead = ph.groups.get(0);
-            String chip = lead.minS < 0 ? " -- " : String.format(Locale.US, " %3ds ", (long) Math.ceil(ph.current ? lead.minS : ph.startS));
             int c0 = sb.length();
-            sb.append(chip);
+            sb.append(chip(ph, lead));
             sb.setSpan(new android.text.style.BackgroundColorSpan(darker(color(lead.state))), c0, sb.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
             sb.setSpan(new ForegroundColorSpan(Color.WHITE), c0, sb.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
             sb.append("  groups");

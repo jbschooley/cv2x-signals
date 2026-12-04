@@ -97,14 +97,20 @@ final class DriveLogic {
         return bestD == Double.MAX_VALUE ? null : new double[]{bestD, along};
     }
 
-    /** A signal group's state at one instant: seconds left by min/max end time (-1 unknown). */
+    /**
+     * A signal group's state at one instant: seconds left by min/max end time (-1 unknown).
+     * tentative: its end time has passed with no newer SPaT, so it's predicted or may change.
+     */
     static final class GroupNow {
         final int group;
         final char state;
         final double minS, maxS;
+        final boolean tentative;
 
-        GroupNow(int group, char state, double minS, double maxS) {
-            this.group = group; this.state = state; this.minS = minS; this.maxS = maxS;
+        GroupNow(int group, char state, double minS, double maxS) { this(group, state, minS, maxS, false); }
+
+        GroupNow(int group, char state, double minS, double maxS, boolean tentative) {
+            this.group = group; this.state = state; this.minS = minS; this.maxS = maxS; this.tentative = tentative;
         }
     }
 
