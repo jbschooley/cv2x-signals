@@ -12,6 +12,31 @@ and what's next. Update it whenever one of those changes.
 - **Decoder available.** The scheduled fixed-point decoder now stores soft bits only for received symbols. The widest MAP’s peak scratch fell from 51,230 to 48,926 bytes in Mac replay. It matched 2,049 of 2,051 reference transport blocks and decoded 104 MAPs. All 20 Rust tests passed and the ESP32 benchmark cross-built. On-board latency and combined firmware RAM still need measuring. Blind SCI averaged about 1 second per capture in the earlier hardware benchmark.
 - **Next measurement.** Park at the same broadcasting intersection and run the stock and prototype firmware on the two C5s, then swap firmware across boards. Keep antennas and placement fixed and use the same host decoder. Compare time to first complete live MAP, SPaT update gaps and the firmware counters. The paired stock drive showed similar peak SNR (31 internal, 32 external), a higher reported noise floor on the external board, and more decoded SPaT on the external board (127 vs. 98). Use the crossover to control for those board differences. The test requires no Cohda.
 
+## Field tests, 2026-12-03 evening
+
+Recordings are in `esp32-capture/captures/` (gitignored). Decoded with `cv2x-rs` `audit`.
+
+- **Ungated ESPsoup prototype, drive 1** (external board): 17,249 windows delivered, 27 SPaT from
+  intersections 6155, 6213 and 6395, no MAP. Firmware counters: 238,022 captured, 220,773 skipped for
+  a full USB buffer, 0 capture failures. The stock board delivered only 8 USB records because a phone
+  held its Bluetooth link, so this was not a comparison.
+- **Burst-gated prototype** (`esp32-capture/espsoup/burst-gate.patch`, whole-band block-energy
+  max/min ratio ≥ 1.3, every 20th window passes). Its threshold came from replaying the drive-1
+  windows, where it kept 31 of 33 transport blocks and dropped 67% of windows. On air, over the same
+  ~90 s past the RSU at intersection 6512: stock 2.2.7 (internal) delivered 383 windows, 61 with
+  SCI, 23 SPaT and 2 MAP. The gated prototype (external) delivered 1,274 windows, 26 with SCI,
+  1 SPaT and no MAP. It also missed narrow BSM allocations from a nearby vehicle (13 SCI on stock
+  vs. 1). The prototype with blind timed windows does not beat stock.
+- **Stock vs. stock, parked by the RSU at 6512.** The external board was restored to 2.2.7 from
+  `esp32-backup/3844be0d489c-pre-espsoup.bin` (write hash verified). Over the same interval
+  (18:31:30 local to the end), the external board delivered 497 captures, 204 TBs, 172 SPaT and
+  32 MAP. The internal board delivered 500 captures, 210 TBs, 164 SPaT and 46 MAP. I/Q burst SNR
+  medians were 0.6 dB (external) and 2.4 dB (internal), with maxima of 16.0 and 13.4 dB. The
+  external board had a higher noise block (10.4 vs. 8.2, uncalibrated 4-bit units). At this site
+  the internal-antenna board is at least as good as the external one.
+- Both boards are on stock 2.2.7 now. While a phone holds a board's BLE link, 2.2.7 sends to BLE
+  rather than USB, so USB recording needs that link free (`ble=idle` in the boot log).
+
 ## What works
 
 - **Reception:** V2X2MAP ESP32-C5 receivers (firmware 2.2.7, C-V2X mode, 5915 MHz / channel 183)
