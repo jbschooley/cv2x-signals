@@ -84,8 +84,21 @@ final class UsbLink extends Thread {
             }
             sink.onState("USB open, waiting for boot");
 
-            byte[] buf = new byte[16384];
+            // Several reads queued at once, so the host keeps draining the board's USB ring while we write and
+            // decode the previous chunk. With one blocking read at a time the phone lost ~52% of selected windows
+            // to a full ring at the Target intersection, against ~33% on the Mac.
+            final int depth = 8, size = 16384;
+            java.util.List<android.hardware.usb.UsbRequest> reqs = new java.util.ArrayList<>();
+            for (int i = 0; i < depth; i++) {
+                android.hardware.usb.UsbRequest r = new android.hardware.usb.UsbRequest();
+                if (!r.initialize(conn, in)) { sink.onState("cannot set up USB reads"); return; }
+                java.nio.ByteBuffer bb = java.nio.ByteBuffer.allocate(size);
+                r.setClientData(bb);
+                if (!r.queue(bb)) { sink.onState("cannot queue USB read"); return; }
+                reqs.add(r);
+            }
             long total = 0;
+            boolean receiving = false;
             Lines lines = new Lines();
             // the board may have just reset: start once it has booted, and again whenever records stop for 5 s
             long nextStart = System.currentTimeMillis() + 3000, stopAt = 0;
@@ -101,14 +114,25 @@ final class UsbLink extends Thread {
                     write(conn, out, "V2XRX\n");
                     nextStart = now + 5000;
                     sink.onState("sent V2XRX, waiting for records");
+                    receiving = false;
                 }
-                int n = conn.bulkTransfer(in, buf, buf.length, 200); // -1 on timeout as well as error
+                android.hardware.usb.UsbRequest done;
+                try {
+                    done = conn.requestWait(200);
+                } catch (java.util.concurrent.TimeoutException e) {
+                    continue;
+                }
+                if (done == null) break; // the connection went away
+                java.nio.ByteBuffer bb = (java.nio.ByteBuffer) done.getClientData();
+                int n = bb.position();
+                byte[] chunk = Arrays.copyOf(bb.array(), n);
+                bb.clear();
+                if (!done.queue(bb)) { sink.onState("USB read failed"); break; }
                 if (n <= 0) continue;
                 if (total == 0) Log.i(TAG, "first bytes from the board: " + n);
                 total += n;
-                byte[] chunk = Arrays.copyOf(buf, n);
                 if (sink.onData(chunk) > 0) {
-                    if (stopAt == 0) sink.onState("receiving");
+                    if (stopAt == 0 && !receiving) { sink.onState("receiving"); receiving = true; }
                     nextStart = System.currentTimeMillis() + 5000;
                 }
                 boolean ended = false;
@@ -118,6 +142,7 @@ final class UsbLink extends Thread {
                 }
                 if (ended && stopAt != 0) break;
             }
+            for (android.hardware.usb.UsbRequest r : reqs) { r.cancel(); r.close(); }
             sink.onState(detached ? "detached" : "stopped");
             Log.i(TAG, "link ended, " + total + " bytes");
         } catch (RuntimeException e) { // a bad device must not take the app down
