@@ -1,0 +1,296 @@
+diff --git a/main/families/c5_c6_c61/c5_engine.h b/main/families/c5_c6_c61/c5_engine.h
+index 0d52dae..3a24033 100644
+--- a/main/families/c5_c6_c61/c5_engine.h
++++ b/main/families/c5_c6_c61/c5_engine.h
+@@ -40,6 +40,7 @@ static bool opt_stock_engine;     /* ENGINE STOCK: vendor adctrig for <=16380 */
+ static uint32_t opt_seq;
+ static int64_t opt_last_t0;
+ static unsigned opt_last_lag, opt_last_p0, opt_last_p1;
++static int opt_t0_mod = -1;       /* >= 0: fast_capture starts when esp_timer us mod 1000 equals this (V2XRX alignment) */
+ 
+ /* ---------------------------------------------------------------- engine */
+ static inline uint32_t dump_pos16(void) { return REG_READ(DUMP_MODE) & 0xffffu; }
+@@ -113,6 +114,11 @@ static const char *fast_capture(unsigned n, unsigned div, uint32_t *elapsed) {
+     unsigned analog_saved[2]; rx_analog_apply(analog_saved);
+     uint32_t owner;
+     dump_arm(div, big ? 2 * HALF_WORDS : n, false, &owner);
++    if (opt_t0_mod >= 0) {
++        int64_t at = esp_timer_get_time();
++        at += (opt_t0_mod - at % 1000 + 1000) % 1000;
++        while (esp_timer_get_time() < at) {}
++    }
+     int64_t t0 = esp_timer_get_time();
+     dump_go();
+     uint32_t p0 = 0, p1 = 0;
+diff --git a/main/families/c5_c6_c61/c5_opt.h b/main/families/c5_c6_c61/c5_opt.h
+index 5990055..32731b7 100644
+--- a/main/families/c5_c6_c61/c5_opt.h
++++ b/main/families/c5_c6_c61/c5_opt.h
+@@ -31,17 +31,20 @@ static bool opt_command(char *line) {
+     unsigned v2x_gain; char v2x_extra;
+     /* Trailing options, any order. Defaults: narrow selected windows trimmed and wide ones whole, MAP priority on,
+      * packing boost 1 (2x the peak-safe level). " NT" sends everything whole, " TR" trims narrow (the default),
+-     * " M0" turns MAP priority off, " X0".." X3" set the boost. "V2XRX G60 X0 M0", "V2XRX AGC", ... */
++     * " M0" turns MAP priority off, " X0".." X3" set the boost, " A1" turns subframe alignment on (" A0", the default,
++     * off). "V2XRX G60 X0 M0", "V2XRX AGC", ... */
+     if (!strncmp(line, "V2XRX", 5)) {
+         v2x_notrim = false;
+         v2x_boost = 1;
+         v2x_mapprio = true;
++        v2x_align = false;
+         for (size_t v2x_len = strlen(line); v2x_len >= 8 && line[v2x_len - 3] == ' '; v2x_len = strlen(line)) {
+             const char *t = line + v2x_len - 2;
+             if (!strcmp(t, "TR")) v2x_notrim = false;
+             else if (!strcmp(t, "NT")) v2x_notrim = true;
+             else if (t[0] == 'X' && t[1] >= '0' && t[1] <= '3') v2x_boost = t[1] - '0';
+             else if (t[0] == 'M' && (t[1] == '0' || t[1] == '1')) v2x_mapprio = t[1] == '1';
++            else if (t[0] == 'A' && (t[1] == '0' || t[1] == '1')) v2x_align = t[1] == '1';
+             else break;
+             line[v2x_len - 3] = 0;
+         }
+diff --git a/main/families/c5_c6_c61/cv2x_detect.h b/main/families/c5_c6_c61/cv2x_detect.h
+index 9347e3a..039d110 100644
+--- a/main/families/c5_c6_c61/cv2x_detect.h
++++ b/main/families/c5_c6_c61/cv2x_detect.h
+@@ -71,6 +71,8 @@ static void v2d_fft_sub(const uint32_t *w, int dci, int dcq, uint64_t sub[V2D_NS
+ static uint32_t v2d_e[V2D_MAXSL][V2D_NSUB];
+ static uint64_t v2d_on[V2D_NSUB], v2d_lo[V2D_NSUB];
+ static unsigned v2d_tpk[V2D_NSUB];
++static int v2d_dci, v2d_dcq;
++static uint64_t v2d_thr;   /* onset threshold from the last v2d_onset */
+ 
+ /* Per sub-channel: 10 x (strongest sustained 360 us) / (quietest FFT), into ratio10[]. Returns the largest. */
+ static unsigned v2d_select(const uint32_t *w, unsigned n, unsigned ratio10[V2D_NSUB]) {
+@@ -79,6 +81,7 @@ static unsigned v2d_select(const uint32_t *w, unsigned n, unsigned ratio10[V2D_N
+     int si = 0, sq = 0, k = 0;
+     for (unsigned j = 0; j < n; j += 16, k++) { si += v2d_i(w[j]); sq += v2d_q(w[j]); }
+     int dci = si / k, dcq = sq / k;
++    v2d_dci = dci; v2d_dcq = dcq;
+     for (unsigned t = 0; t < ns; t++) {
+         uint64_t sub[V2D_NSUB] = {0};
+         v2d_fft_sub(w + t * V2D_SLICE, dci, dcq, sub);
+@@ -119,11 +122,32 @@ static unsigned v2d_width(const unsigned ratio10[V2D_NSUB], unsigned k10) {
+ static unsigned v2d_onset(unsigned m) {
+     uint64_t p = (v2d_on[m] / 3) * (v2d_lo[m] ? v2d_lo[m] : 1), thr = 0;   /* both factors < 2^32 */
+     for (int b = 31; b >= 0; b--) { uint64_t c = thr | (1ull << b); if (c * c <= p) thr = c; }
++    v2d_thr = thr;
+     unsigned t = v2d_tpk[m], lim = t > 16 ? t - 16 : 0;
+     while (t > lim && v2d_e[t - 1][m] >= thr) t--;
+     return t && v2d_e[t - 1][m] < thr ? t : 0;
+ }
+ 
++/* v2d_onset to 4 us, in samples from the window start: FFTs every 4 us through the slice before the onset slice, first
++ * of two in a row at or above the threshold. 0 when there is no onset. On the 2026-12-03 Target recordings it was within
++ * -2.1..+0.6 us (quartiles) of the subframe start found by decoding the SCI. */
++#define V2D_FINE_STEP 80u
++static unsigned v2d_onset_fine(const uint32_t *w, unsigned m) {
++    unsigned t = v2d_onset(m);
++    if (!t) return 0;
++    unsigned p = (t - 1) * V2D_SLICE, best = t * V2D_SLICE;
++    bool above_next = true;   /* the onset slice itself is above */
++    for (unsigned q = best - V2D_FINE_STEP; q > p; q -= V2D_FINE_STEP) {
++        uint64_t sub[V2D_NSUB] = {0};
++        v2d_fft_sub(w + q, v2d_dci, v2d_dcq, sub);
++        bool above = sub[m] >= v2d_thr;
++        if (above && above_next) best = q;
++        else if (!above && !above_next) break;
++        above_next = above;
++    }
++    return best;
++}
++
+ #define V2D_PRE 2400u    /* 120 us kept before the onset slice: its 40 us uncertainty plus two slices detected late */
+ #define V2D_KEEP 23200u  /* 1.16 ms: those 120 us, the 1 ms subframe and 40 us after */
+ 
+@@ -138,3 +162,82 @@ static unsigned v2d_trim(unsigned m, unsigned n, unsigned *start) {
+     *start = s;
+     return n - s < V2D_KEEP ? n - s : V2D_KEEP;
+ }
++
++/* Subframe grid tracker. LTE-V2X transmitters start subframes on a common 1 ms grid (GNSS time); the board clock drifts
++ * against it, by 0.5-8 us/s in the 2026-12-03 Target recordings (decoded SCI timing), and the drift changed within
++ * minutes. State: phase of subframe starts in ns modulo 1 ms of the local microsecond clock, drift in ns/s.
++ * Acquisition: at least V2G_ACQ_MIN of the onsets of the last 2 s (and half of them) within +-20 us of one another.
++ * Tracking: onsets within V2G_GATE_NS of the prediction pull the phase by a quarter of the error, and the drift is
++ * re-estimated from the phase change over at least 2 s. V2G_MISS onsets in a row outside the gate, or V2G_LOST_US
++ * without one inside, drop the lock. */
++#define V2G_N 16
++#define V2G_ACQ_NS 20000
++#define V2G_ACQ_MIN 4
++#define V2G_ACQ_US 2000000
++#define V2G_GATE_NS 50000
++#define V2G_MISS 8
++#define V2G_LOST_US 10000000
++#define V2G_RATE_US 2000000
++#define V2G_RATE_MAX 50000
++
++typedef struct {
++    int64_t t[V2G_N]; int32_t p[V2G_N]; unsigned w;   /* recent onsets (time us, phase ns), for acquisition */
++    bool lock; unsigned miss;
++    int64_t tr, last, ta;                            /* phase reference time, last onset in the gate, drift anchor */
++    int32_t ph, rate, pa;                            /* phase at tr (ns), drift (ns/s), phase at ta */
++} v2g_t;
++
++static int32_t v2g_wrap(int64_t x) {   /* to [-500000, 500000) ns */
++    x %= 1000000;
++    if (x < -500000) x += 1000000;
++    else if (x >= 500000) x -= 1000000;
++    return (int32_t)x;
++}
++static int32_t v2g_mod(int64_t x) { x %= 1000000; return (int32_t)(x < 0 ? x + 1000000 : x); }
++/* Predicted phase (ns, 0..999999) of subframe starts at local time t_us. */
++static int32_t v2g_phase(const v2g_t *g, int64_t t_us) { return v2g_mod(g->ph + (int64_t)g->rate * (t_us - g->tr) / 1000000); }
++
++/* A burst onset at local time t_us + frac_ns. Returns whether the tracker is locked afterwards. */
++static bool v2g_onset(v2g_t *g, int64_t t_us, int32_t frac_ns) {
++    int32_t m = v2g_mod((t_us % 1000) * 1000 + frac_ns);
++    if (g->lock && t_us - g->last > V2G_LOST_US) g->lock = false;
++    if (g->lock) {
++        int32_t pred = v2g_phase(g, t_us), e = v2g_wrap(m - pred);
++        if (e <= V2G_GATE_NS && e >= -V2G_GATE_NS) {
++            g->ph = v2g_mod(pred + e / 4);
++            g->tr = g->last = t_us;
++            g->miss = 0;
++            if (t_us - g->ta >= V2G_RATE_US) {
++                int64_t r = (int64_t)v2g_wrap(g->ph - g->pa) * 1000000 / (t_us - g->ta);
++                r = (3 * (int64_t)g->rate + r) / 4;
++                g->rate = r > V2G_RATE_MAX ? V2G_RATE_MAX : r < -V2G_RATE_MAX ? -V2G_RATE_MAX : (int32_t)r;
++                g->ta = t_us; g->pa = g->ph;
++            }
++        } else if (++g->miss >= V2G_MISS) g->lock = false;
++    }
++    g->t[g->w] = t_us; g->p[g->w] = m; g->w = (g->w + 1) % V2G_N;
++    if (g->lock) return true;
++    unsigned valid = 0, best = 0, bi = 0;
++    for (unsigned i = 0; i < V2G_N; i++) {
++        if (!g->t[i] || t_us - g->t[i] > V2G_ACQ_US) continue;
++        valid++;
++        unsigned c = 0;
++        for (unsigned j = 0; j < V2G_N; j++) {
++            int32_t d = v2g_wrap(g->p[j] - g->p[i]);
++            c += g->t[j] && t_us - g->t[j] <= V2G_ACQ_US && d <= V2G_ACQ_NS && d >= -V2G_ACQ_NS;
++        }
++        if (c > best) { best = c; bi = i; }
++    }
++    if (best < V2G_ACQ_MIN || 2 * best < valid) return false;
++    int64_t sum = 0;
++    for (unsigned j = 0; j < V2G_N; j++) {
++        int32_t d = v2g_wrap(g->p[j] - g->p[bi]);
++        if (g->t[j] && t_us - g->t[j] <= V2G_ACQ_US && d <= V2G_ACQ_NS && d >= -V2G_ACQ_NS) sum += d;
++    }
++    g->ph = v2g_mod(g->p[bi] + sum / (int64_t)best);
++    g->tr = g->last = g->ta = t_us;
++    g->pa = g->ph;
++    g->miss = 0;
++    g->lock = true;
++    return true;
++}
+diff --git a/main/families/c5_c6_c61/cv2x_rx.h b/main/families/c5_c6_c61/cv2x_rx.h
+index 9138d05..25b7fc8 100644
+--- a/main/families/c5_c6_c61/cv2x_rx.h
++++ b/main/families/c5_c6_c61/cv2x_rx.h
+@@ -88,6 +88,20 @@ static void v2x_header(uint8_t *out, uint32_t seq, uint32_t uptime, unsigned n,
+ #define V2X_RING 57344u
+ 
+ static bool v2x_notrim;   /* "V2XRX ... NT": send selected windows whole, for an on-air A/B of trimming */
++/* Subframe alignment ("V2XRX ... A1"; off by default until a bench run shows its cost in captures/s): once the grid
++ * tracker has locked onto the onsets of strong bursts, each capture starts V2X_LEAD us before a subframe boundary, so the
++ * 1.6 ms window holds that whole subframe. Free-running windows cut the PSSCH subframe in 251 of 407 v2 windows with an
++ * SCI but no transport block (Target, 2026-12-03). */
++static bool v2x_align;
++static v2g_t v2x_grid;    /* kept across runs: same board clock, same grid; it unlocks itself when onsets stop agreeing */
++#define V2X_LEAD 125   /* signed: phase - V2X_LEAD * 1000 must not wrap as unsigned when the phase is under 125 us */
++/* An aligned window is used only up to 40 us past its subframe: the rest is the first 475 us of the next subframe,
++ * whose bursts gave SCIs but no transport block (0 of 82 on air at Target, 2026-12-03, vs 33 of 33 for the aligned one). */
++#define V2X_ALIGNED ((V2X_LEAD + 1040) * V2D_SPU)
++/* Onsets that feed the tracker. On the Target recordings 67-80% of selected onsets were off the grid, half or more of
++ * them from ratios under 20; in the replay a floor of 30 locked more often than 10, 20 or 50. */
++#define V2X_ONSET_K10 300u
++static bool v2x_locked(void) { return v2x_grid.lock && esp_timer_get_time() - v2x_grid.last <= V2G_LOST_US; }
+ 
+ static void v2x_run(bool agc, unsigned gain) {
+     unsigned ring = V2X_RING;
+@@ -106,49 +120,63 @@ static void v2x_run(bool agc, unsigned gain) {
+     c5_tune_method = 4;
+     rx_ready = false;
+     prepare_rx();
+-    char ok[80];
+-    if (agc) snprintf(ok, sizeof(ok), "OK V2XRX gain=agc trim=%d boost=%u mapprio=%d ring=%u heap=%u\n", !v2x_notrim, v2x_boost, v2x_mapprio, ring,
+-                      (unsigned)heap_caps_get_free_size(MALLOC_CAP_8BIT));
+-    else snprintf(ok, sizeof(ok), "OK V2XRX gain=%u trim=%d boost=%u mapprio=%d ring=%u heap=%u\n", gain_code, !v2x_notrim, v2x_boost, v2x_mapprio, ring,
+-                  (unsigned)heap_caps_get_free_size(MALLOC_CAP_8BIT));
++    char ok[128];
++    if (agc) snprintf(ok, sizeof(ok), "OK V2XRX gain=agc trim=%d boost=%u mapprio=%d align=%d lock=%d ring=%u heap=%u\n", !v2x_notrim, v2x_boost, v2x_mapprio,
++                      v2x_align, v2x_locked(), ring, (unsigned)heap_caps_get_free_size(MALLOC_CAP_8BIT));
++    else snprintf(ok, sizeof(ok), "OK V2XRX gain=%u trim=%d boost=%u mapprio=%d align=%d lock=%d ring=%u heap=%u\n", gain_code, !v2x_notrim, v2x_boost,
++                  v2x_mapprio, v2x_align, v2x_locked(), ring, (unsigned)heap_caps_get_free_size(MALLOC_CAP_8BIT));
+     reply(ok);
+ 
+     static uint32_t seq;
+-    uint32_t captured = 0, queued = 0, full = 0, failed = 0, skipped = 0, selected = 0, wide = 0, lost = 0;
++    uint32_t captured = 0, queued = 0, full = 0, failed = 0, skipped = 0, selected = 0, wide = 0, lost = 0, aligned = 0, locks = 0;
+     unsigned last_tail = 0;
+     int64_t last_progress = esp_timer_get_time();
+     const char *reason = "stop";
+     while (!burst_serial_stop_requested()) {
+         uint32_t elapsed;
+-        if (fast_capture(V2X_SAMPLES, V2X_DIVIDER, &elapsed)) {
++        bool locked = v2x_align && v2x_locked();
++        if (locked) opt_t0_mod = v2g_mod(v2g_phase(&v2x_grid, esp_timer_get_time()) - V2X_LEAD * 1000) / 1000;
++        const char *err = fast_capture(V2X_SAMPLES, V2X_DIVIDER, &elapsed);
++        opt_t0_mod = -1;
++        if (err) {
+             failed++;
+             reason = "capture_error";
+             break;
+         }
+         captured++;
+         seq++;
++        /* Aligned: the window started V2X_LEAD us (+-20) before a predicted subframe boundary. */
++        unsigned edge = locked ? v2g_mod(v2g_phase(&v2x_grid, opt_last_t0) - opt_last_t0 % 1000 * 1000) / 1000 : 0;
++        bool alg = locked && edge + 20 >= V2X_LEAD && edge <= V2X_LEAD + 20;
++        aligned += alg;
++        unsigned nwin = alg ? V2X_ALIGNED : V2X_SAMPLES;
+         /* The selector runs on every window, so selected windows that find no room are counted as lost. */
+-        unsigned r[V2D_NSUB], top = v2d_select(DUMP_BUF, V2X_SAMPLES, r), m = 0;
++        unsigned r[V2D_NSUB], top = v2d_select(DUMP_BUF, nwin, r), m = 0;
+         for (unsigned k = 1; k < V2D_NSUB; k++) if (r[k] > r[m]) m = k;
+         bool sel = top >= V2X_K10, wid = sel && v2d_width(r, V2X_K10) >= 4;   /* MAP used 4-10 sub-channels */
+         bool audit = !sel && seq % V2X_AUDIT == 0;
++        if (sel && top >= V2X_ONSET_K10) {   /* before v2x_pack, which overwrites the samples */
++            unsigned k = v2d_onset_fine(DUMP_BUF, m);
++            bool was = v2x_locked();
++            if (k) locks += v2g_onset(&v2x_grid, opt_last_t0 + k / V2D_SPU, k % V2D_SPU * 50) && !was;
++        }
+         selected += sel;
+         wide += wid;
+         if (sel || audit) {
+             /* Selected windows go out cut to their burst; an audit window is whole and only queued when one trimmed
+              * selected window still fits after it, so audits never hold back a selected window. */
+             /* Wide windows (likely MAP) go whole: on air at the Target intersection, trimming everything gave 0 MAP vs 6 untrimmed. */
+-            unsigned start = 0, n = sel && !wid && !v2x_notrim ? v2d_trim(m, V2X_SAMPLES, &start) : V2X_SAMPLES;
++            unsigned start = 0, n = sel && !wid && !v2x_notrim ? v2d_trim(m, nwin, &start) : nwin;
+             unsigned need = V2X_HEADER + n + (audit ? V2X_HEADER + V2D_KEEP : 0);
+             if (sel && !wid && v2x_mapprio) need += V2X_HEADER + V2X_SAMPLES;
+             if (ring_used() + need <= st_ring_size) {
+-                v2x_pack(DUMP_BUF, V2X_SAMPLES);
++                v2x_pack(DUMP_BUF, nwin);
+                 const uint8_t *payload = (const uint8_t *)DUMP_BUF + start;
+                 uint8_t header[V2X_HEADER];
+                 v2x_header(header, seq, (uint32_t)opt_last_t0 + start / V2D_SPU, n, start,
+                            esp_rom_crc32_le(0, payload, n));
+                 header[16] = top / 10 > 255 ? 255 : top / 10;     /* selector ratio, capped */
+-                header[23] = sel | wid << 1;                       /* 1 selected, 2 wide; 0 = audit only */
++                header[23] = sel | wid << 1 | alg << 2;            /* 1 selected, 2 wide, 4 aligned; 0 = audit only */
+                 if (ring_frame((const char *)header, sizeof(header), payload, n)) queued++;
+                 else { full++; lost += sel; }
+             } else {
+@@ -175,6 +203,7 @@ static void v2x_run(bool agc, unsigned gain) {
+     char status[256];
+     snprintf(status, sizeof(status), "END V2XRX captured=%" PRIu32 " queued=%" PRIu32 " full=%" PRIu32
+              " skipped=%" PRIu32 " selected=%" PRIu32 " wide=%" PRIu32 " lost=%" PRIu32 " failed=%" PRIu32
+-             " pending_bytes=%u %s\n", captured, queued, full, skipped, selected, wide, lost, failed, ring_used(), reason);
++             " aligned=%" PRIu32 " locks=%" PRIu32 " lock=%d drift=%" PRId32 " pending_bytes=%u %s\n", captured, queued, full, skipped,
++             selected, wide, lost, failed, aligned, locks, v2x_locked(), v2x_grid.rate, ring_used(), reason);
+     reply(status);
+ }
