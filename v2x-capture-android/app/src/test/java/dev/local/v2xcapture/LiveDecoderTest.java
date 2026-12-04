@@ -7,12 +7,14 @@ import java.io.InputStream;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
 import org.json.JSONObject;
+import org.junit.Assume;
 import org.junit.Test;
 
 public class LiveDecoderTest {
     /** Real captures fed as the recording does come out as SPaT for the drive view. */
     @Test
     public void capturesBecomeSpat() throws Exception {
+        Assume.assumeTrue(RustDecoder.AVAILABLE); // needs cv2x-rs/jni built for this host
         byte[] raw;
         try (InputStream in = getClass().getResourceAsStream("/phy_records.bin")) { raw = in.readAllBytes(); }
         List<JSONObject> got = new CopyOnWriteArrayList<>();

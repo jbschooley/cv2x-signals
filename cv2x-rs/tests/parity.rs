@@ -88,3 +88,11 @@ fn wsmp_extension_fields() {
     let got = l2::decode(&tb, 2026).unwrap();
     assert!(matches!(&got[0], l2::Message::Spat(s) if s.id == 6515));
 }
+
+/// A real UDOT SPaT whose WSMP header carries extension fields (option bit set) still decodes.
+#[test]
+fn spat_with_wsmp_extension_fields() {
+    let got = l2::decode(&hex(fs::read_to_string(format!("{FIX}wsmp_ext_spat.hex")).unwrap().trim()), 2026).unwrap();
+    let g: Value = serde_json::from_str(&got[0].to_json()).unwrap();
+    assert_eq!(g["spat"]["id"], 6515); // W Center St & Garden Park
+}

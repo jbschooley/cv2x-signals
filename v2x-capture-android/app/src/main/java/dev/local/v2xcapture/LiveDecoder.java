@@ -80,7 +80,7 @@ final class LiveDecoder {
 
     private static void decode(ItsqParser.Record rec) {
         int year = java.time.Year.now(java.time.ZoneOffset.UTC).getValue();
-        List<JSONObject> msgs = RustDecoder.AVAILABLE ? decodeRust(rec, year) : decodeJava(rec, year);
+        List<JSONObject> msgs = RustDecoder.AVAILABLE ? decodeRust(rec, year) : null; // no native library: nothing decodes
         if (msgs == null) return;
         for (JSONObject o : msgs) {
             synchronized (LiveDecoder.class) {
@@ -114,23 +114,6 @@ final class LiveDecoder {
             return out;
         } catch (JSONException e) {
             return null;
-        }
-    }
-
-    /** Fallback when the native library didn't load. shortcut: delete once Rust has run on real drives. */
-    private static List<JSONObject> decodeJava(ItsqParser.Record rec, int year) {
-        byte[] tb;
-        try {
-            tb = Phy.decode(rec.iq, (int) rec.sampleRate, rec.foffHz);
-        } catch (RuntimeException e) { // one odd capture must not stop the drive
-            return null;
-        }
-        if (tb == null) return null;
-        decoded.incrementAndGet();
-        try {
-            return J2735.decode(tb, year);
-        } catch (J2735.Stop e) {
-            return null; // WSA, BSM etc.
         }
     }
 

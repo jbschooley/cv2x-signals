@@ -9,7 +9,7 @@ final class RustDecoder {
         try {
             System.loadLibrary("cv2x_jni");
             ok = true;
-        } catch (UnsatisfiedLinkError e) { // e.g. an unsupported ABI: LiveDecoder falls back to the Java decoder
+        } catch (UnsatisfiedLinkError e) { // e.g. an unsupported ABI: the phone then decodes nothing
             ok = false;
         }
         AVAILABLE = ok;
