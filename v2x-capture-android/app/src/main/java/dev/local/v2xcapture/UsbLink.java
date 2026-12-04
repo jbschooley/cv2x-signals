@@ -36,11 +36,23 @@ final class UsbLink extends Thread {
     private final Sink sink;
     private volatile boolean stopRequested, detached;
 
-    UsbLink(UsbManager mgr, UsbDevice device, Sink sink) {
+    /** Capture options appended to "V2XRX"; with more than one, the link rotates through them every ROTATE_MS. */
+    private final String[] modes;
+    static final long ROTATE_MS = 30_000;
+    /** Test rotation for drives: firmware defaults, busy sub-channels only, and that with two-part alignment. */
+    static final String[] TEST_MODES = {"", "D1", "A2 D1"};
+
+    UsbLink(UsbManager mgr, UsbDevice device, Sink sink, String[] modes) {
         super("usb-receiver");
         this.mgr = mgr;
         this.device = device;
         this.sink = sink;
+        this.modes = modes.length == 0 ? new String[]{""} : modes;
+    }
+
+    private String startCommand(int mode) {
+        String m = modes[mode % modes.length];
+        return m.isEmpty() ? "V2XRX\n" : "V2XRX " + m + "\n";
     }
 
     static boolean isReceiver(UsbDevice d) { return d != null && d.getVendorId() == VID && d.getProductId() == PID; }
@@ -102,6 +114,9 @@ final class UsbLink extends Thread {
             Lines lines = new Lines();
             // the board may have just reset: start once it has booted, and again whenever records stop for 5 s
             long nextStart = System.currentTimeMillis() + 3000, stopAt = 0;
+            // rotation: STOP the current mode, wait (<= 4 s) for its END line, then start the next one
+            int mode = 0;
+            long rotateAt = modes.length > 1 ? nextStart + ROTATE_MS : Long.MAX_VALUE, switchBy = 0;
             while (!detached) {
                 long now = System.currentTimeMillis();
                 if (stopRequested && stopAt == 0) {
@@ -110,8 +125,18 @@ final class UsbLink extends Thread {
                     sink.onState("stopping");
                 }
                 if (stopAt != 0 && now > stopAt) break;
-                if (stopAt == 0 && now >= nextStart) {
-                    write(conn, out, "V2XRX\n");
+                if (stopAt == 0 && switchBy == 0 && now >= rotateAt) {
+                    write(conn, out, "STOP\n");
+                    switchBy = now + 4000;
+                }
+                if (switchBy != 0 && now > switchBy) { // no END line: start the next mode anyway
+                    switchBy = 0;
+                    mode++;
+                    nextStart = now;
+                    rotateAt = now + ROTATE_MS;
+                }
+                if (stopAt == 0 && switchBy == 0 && now >= nextStart) {
+                    write(conn, out, startCommand(mode));
                     nextStart = now + 5000;
                     sink.onState("sent V2XRX, waiting for records");
                     receiving = false;
@@ -139,6 +164,14 @@ final class UsbLink extends Thread {
                 for (String line : lines.feed(chunk)) {
                     sink.onStats(line);
                     ended |= line.startsWith("END ");
+                    if (line.startsWith("END ") && switchBy != 0 && stopAt == 0) {
+                        switchBy = 0;
+                        mode++;
+                        write(conn, out, startCommand(mode));
+                        nextStart = System.currentTimeMillis() + 5000;
+                        rotateAt = System.currentTimeMillis() + ROTATE_MS;
+                        receiving = false;
+                    }
                 }
                 if (ended && stopAt != 0) break;
             }

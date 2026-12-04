@@ -75,7 +75,7 @@ public class MainActivity extends Activity {
     private static final String USB_PERMISSION = "dev.local.v2xcapture.USB_PERMISSION";
     private TextView status;
     private Button toggle;
-    private CheckBox useUsb;
+    private CheckBox useUsb, rotateModes;
     private UsbManager usb;
     private UsbLink usbLink; // UI thread only
     private final Runnable usbRetry = this::connectUsb;
@@ -217,11 +217,16 @@ public class MainActivity extends Activity {
         useUsb = new CheckBox(this);
         useUsb.setText("USB receiver (ESPsoup ESP32-C5 on USB-C)");
         useUsb.setChecked(true);
+        rotateModes = new CheckBox(this);
+        rotateModes.setText("Test: rotate capture modes every 30 s (default, D1, A2 D1)");
+        rotateModes.setChecked(getPreferences(MODE_PRIVATE).getBoolean("rotateModes", false));
+        rotateModes.setOnCheckedChangeListener((box, on) -> getPreferences(MODE_PRIVATE).edit().putBoolean("rotateModes", on).apply());
         Button intersections = new Button(this);
         intersections.setText("Drive view");
         intersections.setOnClickListener(v -> startActivity(new android.content.Intent(this, IntersectionsActivity.class)));
         col.addView(toggle);
         col.addView(useUsb);
+        col.addView(rotateModes);
         col.addView(intersections);
         col.addView(scroll);
         setContentView(col);
@@ -315,7 +320,7 @@ public class MainActivity extends Activity {
             receivers.put("usb", r);
         }
         r.state = "opening USB";
-        usbLink = r.link = new UsbLink(usb, dev, r);
+        usbLink = r.link = new UsbLink(usb, dev, r, rotateModes.isChecked() ? UsbLink.TEST_MODES : new String[]{""});
         usbLink.start();
         render();
     }
