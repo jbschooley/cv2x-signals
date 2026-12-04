@@ -1,0 +1,174 @@
+diff --git a/main/families/c5_c6_c61/c5_opt.h b/main/families/c5_c6_c61/c5_opt.h
+index 32731b7..fb0bc84 100644
+--- a/main/families/c5_c6_c61/c5_opt.h
++++ b/main/families/c5_c6_c61/c5_opt.h
+@@ -31,20 +31,20 @@ static bool opt_command(char *line) {
+     unsigned v2x_gain; char v2x_extra;
+     /* Trailing options, any order. Defaults: narrow selected windows trimmed and wide ones whole, MAP priority on,
+      * packing boost 1 (2x the peak-safe level). " NT" sends everything whole, " TR" trims narrow (the default),
+-     * " M0" turns MAP priority off, " X0".." X3" set the boost, " A1" turns subframe alignment on (" A0", the default,
+-     * off). "V2XRX G60 X0 M0", "V2XRX AGC", ... */
++     * " M0" turns MAP priority off, " X0".." X3" set the boost, " A1" turns subframe alignment on, " A2" aligns and
++     * sends subframes B and B+1 as two records (" A0", the default, off). "V2XRX G60 X0 M0", "V2XRX AGC", ... */
+     if (!strncmp(line, "V2XRX", 5)) {
+         v2x_notrim = false;
+         v2x_boost = 1;
+         v2x_mapprio = true;
+-        v2x_align = false;
++        v2x_align = 0;
+         for (size_t v2x_len = strlen(line); v2x_len >= 8 && line[v2x_len - 3] == ' '; v2x_len = strlen(line)) {
+             const char *t = line + v2x_len - 2;
+             if (!strcmp(t, "TR")) v2x_notrim = false;
+             else if (!strcmp(t, "NT")) v2x_notrim = true;
+             else if (t[0] == 'X' && t[1] >= '0' && t[1] <= '3') v2x_boost = t[1] - '0';
+             else if (t[0] == 'M' && (t[1] == '0' || t[1] == '1')) v2x_mapprio = t[1] == '1';
+-            else if (t[0] == 'A' && (t[1] == '0' || t[1] == '1')) v2x_align = t[1] == '1';
++            else if (t[0] == 'A' && t[1] >= '0' && t[1] <= '2') v2x_align = t[1] - '0';
+             else break;
+             line[v2x_len - 3] = 0;
+         }
+diff --git a/main/families/c5_c6_c61/cv2x_rx.h b/main/families/c5_c6_c61/cv2x_rx.h
+index 25b7fc8..29d8e03 100644
+--- a/main/families/c5_c6_c61/cv2x_rx.h
++++ b/main/families/c5_c6_c61/cv2x_rx.h
+@@ -92,12 +92,17 @@ static bool v2x_notrim;   /* "V2XRX ... NT": send selected windows whole, for an
+  * tracker has locked onto the onsets of strong bursts, each capture starts V2X_LEAD us before a subframe boundary, so the
+  * 1.6 ms window holds that whole subframe. Free-running windows cut the PSSCH subframe in 251 of 407 v2 windows with an
+  * SCI but no transport block (Target, 2026-12-03). */
+-static bool v2x_align;
++static unsigned v2x_align;   /* 0 off, 1 "A1", 2 "A2" */
+ static v2g_t v2x_grid;    /* kept across runs: same board clock, same grid; it unlocks itself when onsets stop agreeing */
+ #define V2X_LEAD 125   /* signed: phase - V2X_LEAD * 1000 must not wrap as unsigned when the phase is under 125 us */
+-/* An aligned window is used only up to 40 us past its subframe: the rest is the first 475 us of the next subframe,
++/* "A1": an aligned window is used only up to 40 us past its subframe: the rest is the first 475 us of the next subframe,
+  * whose bursts gave SCIs but no transport block (0 of 82 on air at Target, 2026-12-03, vs 33 of 33 for the aligned one). */
+-#define V2X_ALIGNED ((V2X_LEAD + 1040) * V2D_SPU)
++/* "A2": the longest capture (BIG_MAX, 1.635 ms) starting 60 us before a boundary, sent as two records selected on their
++ * own: subframe B from the window start to 40 us past it, and the first 575 us (8 symbols) of B+1 from 60 us before
++ * it. Two whole subframes would need 2.165 ms, more than the 128 KB dump buffer holds. Subframes cut at the window end
++ * with 7-8 symbols inside gave a transport block in 47% of narrow and 63% of wide SCI windows (free-running 2026-12-03
++ * recordings), against 0% with 6. Leads of 60 or 40 us instead of 125 kept 24 of 25 transport blocks (A1 windows). */
++#define V2X_LEAD2 60
+ /* Onsets that feed the tracker. On the Target recordings 67-80% of selected onsets were off the grid, half or more of
+  * them from ratios under 20; in the replay a floor of 30 locked more often than 10, 20 or 50. */
+ #define V2X_ONSET_K10 300u
+@@ -121,9 +126,9 @@ static void v2x_run(bool agc, unsigned gain) {
+     rx_ready = false;
+     prepare_rx();
+     char ok[128];
+-    if (agc) snprintf(ok, sizeof(ok), "OK V2XRX gain=agc trim=%d boost=%u mapprio=%d align=%d lock=%d ring=%u heap=%u\n", !v2x_notrim, v2x_boost, v2x_mapprio,
++    if (agc) snprintf(ok, sizeof(ok), "OK V2XRX gain=agc trim=%d boost=%u mapprio=%d align=%u lock=%d ring=%u heap=%u\n", !v2x_notrim, v2x_boost, v2x_mapprio,
+                       v2x_align, v2x_locked(), ring, (unsigned)heap_caps_get_free_size(MALLOC_CAP_8BIT));
+-    else snprintf(ok, sizeof(ok), "OK V2XRX gain=%u trim=%d boost=%u mapprio=%d align=%d lock=%d ring=%u heap=%u\n", gain_code, !v2x_notrim, v2x_boost,
++    else snprintf(ok, sizeof(ok), "OK V2XRX gain=%u trim=%d boost=%u mapprio=%d align=%u lock=%d ring=%u heap=%u\n", gain_code, !v2x_notrim, v2x_boost,
+                   v2x_mapprio, v2x_align, v2x_locked(), ring, (unsigned)heap_caps_get_free_size(MALLOC_CAP_8BIT));
+     reply(ok);
+ 
+@@ -134,9 +139,11 @@ static void v2x_run(bool agc, unsigned gain) {
+     const char *reason = "stop";
+     while (!burst_serial_stop_requested()) {
+         uint32_t elapsed;
+-        bool locked = v2x_align && v2x_locked();
+-        if (locked) opt_t0_mod = v2g_mod(v2g_phase(&v2x_grid, esp_timer_get_time()) - V2X_LEAD * 1000) / 1000;
+-        const char *err = fast_capture(V2X_SAMPLES, V2X_DIVIDER, &elapsed);
++        bool locked = v2x_align && v2x_locked(), two = locked && v2x_align == 2;
++        int lead = two ? V2X_LEAD2 : V2X_LEAD;
++        unsigned ncap = two ? BIG_MAX : V2X_SAMPLES;
++        if (locked) opt_t0_mod = v2g_mod(v2g_phase(&v2x_grid, esp_timer_get_time()) - lead * 1000) / 1000;
++        const char *err = fast_capture(ncap, V2X_DIVIDER, &elapsed);
+         opt_t0_mod = -1;
+         if (err) {
+             failed++;
+@@ -145,46 +152,55 @@ static void v2x_run(bool agc, unsigned gain) {
+         }
+         captured++;
+         seq++;
+-        /* Aligned: the window started V2X_LEAD us (+-20) before a predicted subframe boundary. */
+-        unsigned edge = locked ? v2g_mod(v2g_phase(&v2x_grid, opt_last_t0) - opt_last_t0 % 1000 * 1000) / 1000 : 0;
+-        bool alg = locked && edge + 20 >= V2X_LEAD && edge <= V2X_LEAD + 20;
++        /* Aligned: the window started lead us (+-20) before a predicted subframe boundary. */
++        int edge = locked ? v2g_mod(v2g_phase(&v2x_grid, opt_last_t0) - opt_last_t0 % 1000 * 1000) / 1000 : 0;
++        bool alg = locked && edge + 20 >= lead && edge <= lead + 20;
+         aligned += alg;
+-        unsigned nwin = alg ? V2X_ALIGNED : V2X_SAMPLES;
+-        /* The selector runs on every window, so selected windows that find no room are counted as lost. */
+-        unsigned r[V2D_NSUB], top = v2d_select(DUMP_BUF, nwin, r), m = 0;
+-        for (unsigned k = 1; k < V2D_NSUB; k++) if (r[k] > r[m]) m = k;
+-        bool sel = top >= V2X_K10, wid = sel && v2d_width(r, V2X_K10) >= 4;   /* MAP used 4-10 sub-channels */
+-        bool audit = !sel && seq % V2X_AUDIT == 0;
+-        if (sel && top >= V2X_ONSET_K10) {   /* before v2x_pack, which overwrites the samples */
+-            unsigned k = v2d_onset_fine(DUMP_BUF, m);
+-            bool was = v2x_locked();
+-            if (k) locks += v2g_onset(&v2x_grid, opt_last_t0 + k / V2D_SPU, k % V2D_SPU * 50) && !was;
+-        }
+-        selected += sel;
+-        wide += wid;
+-        if (sel || audit) {
+-            /* Selected windows go out cut to their burst; an audit window is whole and only queued when one trimmed
+-             * selected window still fits after it, so audits never hold back a selected window. */
+-            /* Wide windows (likely MAP) go whole: on air at the Target intersection, trimming everything gave 0 MAP vs 6 untrimmed. */
+-            unsigned start = 0, n = sel && !wid && !v2x_notrim ? v2d_trim(m, nwin, &start) : nwin;
+-            unsigned need = V2X_HEADER + n + (audit ? V2X_HEADER + V2D_KEEP : 0);
+-            if (sel && !wid && v2x_mapprio) need += V2X_HEADER + V2X_SAMPLES;
+-            if (ring_used() + need <= st_ring_size) {
+-                v2x_pack(DUMP_BUF, nwin);
+-                const uint8_t *payload = (const uint8_t *)DUMP_BUF + start;
+-                uint8_t header[V2X_HEADER];
+-                v2x_header(header, seq, (uint32_t)opt_last_t0 + start / V2D_SPU, n, start,
+-                           esp_rom_crc32_le(0, payload, n));
+-                header[16] = top / 10 > 255 ? 255 : top / 10;     /* selector ratio, capped */
+-                header[23] = sel | wid << 1 | alg << 2;            /* 1 selected, 2 wide, 4 aligned; 0 = audit only */
+-                if (ring_frame((const char *)header, sizeof(header), payload, n)) queued++;
+-                else { full++; lost += sel; }
++        /* Parts of the window offered as records: [off, off + nwin) of the samples, selected on their own. MAP priority
++         * holds across parts: a narrow part is queued only if a whole 1.6 ms window still fits after it. */
++        unsigned parts = alg && two ? 2 : 1;
++        for (unsigned part = 0; part < parts; part++) {
++            unsigned off = part ? (unsigned)(lead + 1000 - 60) * V2D_SPU : 0;
++            unsigned nwin = part ? ncap - off : alg ? (unsigned)(lead + 1040) * V2D_SPU : ncap;
++            uint32_t *w = DUMP_BUF + off;
++            /* The selector runs on every window, so selected windows that find no room are counted as lost. */
++            unsigned r[V2D_NSUB], top = v2d_select(w, nwin, r), m = 0;
++            for (unsigned k = 1; k < V2D_NSUB; k++) if (r[k] > r[m]) m = k;
++            bool sel = top >= V2X_K10, wid = sel && v2d_width(r, V2X_K10) >= 4;   /* MAP used 4-10 sub-channels */
++            bool audit = !part && !sel && seq % V2X_AUDIT == 0;
++            if (sel && top >= V2X_ONSET_K10) {   /* before v2x_pack, which overwrites the samples */
++                unsigned k = v2d_onset_fine(w, m);
++                if (k) k += off;
++                bool was = v2x_locked();
++                if (k) locks += v2g_onset(&v2x_grid, opt_last_t0 + k / V2D_SPU, k % V2D_SPU * 50) && !was;
++            }
++            selected += sel;
++            wide += wid;
++            if (sel || audit) {
++                /* Selected windows go out cut to their burst; an audit window is whole and only queued when one trimmed
++                 * selected window still fits after it, so audits never hold back a selected window. */
++                /* Wide windows (likely MAP) go whole: on air at the Target intersection, trimming everything gave 0 MAP vs 6 untrimmed. */
++                unsigned start = 0, n = sel && !wid && !v2x_notrim ? v2d_trim(m, nwin, &start) : nwin;
++                unsigned need = V2X_HEADER + n + (audit ? V2X_HEADER + V2D_KEEP : 0);
++                if (sel && !wid && v2x_mapprio) need += V2X_HEADER + V2X_SAMPLES;
++                if (ring_used() + need <= st_ring_size) {
++                    v2x_pack(w, nwin);   /* nwin bytes from w: part 0's ends at word 5,500, before part 1's samples */
++                    const uint8_t *payload = (const uint8_t *)w + start;
++                    uint8_t header[V2X_HEADER];
++                    v2x_header(header, seq, (uint32_t)opt_last_t0 + (off + start) / V2D_SPU, n, off + start,
++                               esp_rom_crc32_le(0, payload, n));
++                    v2x_put_le(header + 34, ncap, 2);
++                    header[16] = top / 10 > 255 ? 255 : top / 10;     /* selector ratio, capped */
++                    header[23] = sel | wid << 1 | alg << 2;            /* 1 selected, 2 wide, 4 aligned; 0 = audit only */
++                    if (ring_frame((const char *)header, sizeof(header), payload, n)) queued++;
++                    else { full++; lost += sel; }
++                } else {
++                    full++;
++                    lost += sel;
++                }
+             } else {
+-                full++;
+-                lost += sel;
++                skipped++;
+             }
+-        } else {
+-            skipped++;
+         }
+         ring_pump();
+         if (st_tail != last_tail || !ring_used()) last_progress = esp_timer_get_time();
