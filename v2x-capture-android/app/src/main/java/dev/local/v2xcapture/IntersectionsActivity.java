@@ -438,17 +438,29 @@ public class IntersectionsActivity extends Activity {
             if (Math.hypot(en[0], en[1]) <= h.radiusM + 10) { m = held; ixNear = h; inside = true; }
             else held = null;
         }
+        boolean offApproach = false;
         if (m == null || ixNear == null) {
-            // live SPaT but no approach to place us on (no MAP yet, or parked / off its lanes): show its phases anyway
             Ix known = lastSpatIx >= 0 ? intersections.get(lastSpatIx) : null;
-            if (isLive() && lastSpatIx >= 0 && System.currentTimeMillis() - lastSpatMs < 30000 && (known == null || nearby)) {
-                show(known != null ? known.name + " (not on an approach)" : "Signal " + lastSpatIx + " (no map yet)",
-                        Color.rgb(60, 60, 65), null, status);
+            boolean fresh = isLive() && lastSpatIx >= 0 && System.currentTimeMillis() - lastSpatMs < 30000;
+            if (fresh && known != null && nearby) {
+                // Nearby (testing): parked or off its lanes, show the full view, oriented from where we are toward it
+                double[] en = DriveLogic.enu(known.lat, known.lon, posLat, posLon);
+                m = new DriveLogic.Match();
+                m.intersection = known.id;
+                m.approach = -1;
+                m.toStopBarM = Math.hypot(en[0], en[1]);
+                heldBearing = (Math.toDegrees(Math.atan2(-en[0], -en[1])) + 360) % 360;
+                ixNear = known;
+                offApproach = true;
+            } else if (fresh && known == null) {
+                // live SPaT from an intersection we can't place (no MAP yet): show its phases anyway
+                show("Signal " + lastSpatIx + " (no map yet)", Color.rgb(60, 60, 65), null, status);
                 list.setText(spatOnly(lastSpatIx, status));
                 return;
+            } else {
+                show("No signal ahead", Color.rgb(60, 60, 65), null, status);
+                return;
             }
-            show("No signal ahead", Color.rgb(60, 60, 65), null, status);
-            return;
         }
         final int ixId = ixNear.id;
         // mark the driver's lanes and draw
@@ -460,7 +472,8 @@ public class IntersectionsActivity extends Activity {
             return s == null ? 'U' : s.state;
         });
 
-        title.setText((inside ? "in intersection" : String.format(Locale.US, "%.0f m", m.toStopBarM)) + " · " + ixNear.name);
+        title.setText((inside ? "in intersection" : String.format(Locale.US, "%.0f m", m.toStopBarM)) + " · " + ixNear.name
+                + (offApproach ? " (nearby)" : ""));
         status = (m.lane != null ? "Lane " + m.lane.id : "Lane unknown") + "  ·  " + status;
         updateMovementBar(ixId, m);
 
