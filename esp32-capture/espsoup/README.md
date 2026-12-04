@@ -174,6 +174,7 @@ The replay understates the firmware in one way. It filters windows that were alr
 
 - **Wide (likely MAP)** now needs at least 4 sub-channels at 3x their quiet level, not necessarily adjacent, and whole-band energy above 2.5x the mean of the window's 4 quietest slices for 13 slices (520 µs) in a row (`v2d_wide` in `cv2x_detect.h`). The old test, 4 adjacent sub-channels at 10x, missed 10-sub-channel transmissions at UDOT 7830, probably its MAP (too weak per sub-channel; 3 SCIs in 9 min, none decoded) and flagged short broadband bursts. Firmware sub-channel 2 also reads weak in most windows, which broke adjacent runs.
 - **D1** never decimates to 5 MS/s: `v2b_plan` gets a minimum run of 3, so narrow windows go out at 10 MS/s.
+- **` W0`** on a `V2XRX` command brings back the old wide test for an on-air A/B (` W1`, the default, is the new one). The `OK` line adds `wide=` (1 new, 0 old). On the bench (no C-V2X in range), alternating 15 s runs of ` D1 W0` and ` D1` gave 188 and 200 wide windows with the old test, 68 and 35 with the new.
 
 Evidence, 2026-12-04 highway drive at 7830 and the 2026-12-03 phone sessions at 6301, with the true allocation from the decoded SCI (`cv2x-rs/examples/sci_diag.rs`):
 
@@ -184,4 +185,4 @@ Evidence, 2026-12-04 highway drive at 7830 and the 2026-12-03 phone sessions at 
 | Narrow SCI | 694 | 27% | 63% |
 | No SCI | 6,596 | 32% | 5% |
 
-Runs of 10, 12 and 15 slices kept 98, 98 and 87% of decoded MAPs, and 16, 10 and 3% of no-SCI windows. At 7830, D1's 5 MS/s windows decoded 4 of 181 with an SCI, against 110 of 192 at 10 MS/s. `wide-replay.c` runs `cv2x_detect.h` unchanged on recorded windows. The recorded windows were already selected and packed to 4 bits, so this shows the decision, not what the board would have captured or sent. Not verified on the board or on air. The build is in `toolchain/v2x-fw227/espsoup-build-wide/` (app SHA-256 `1b6c16b791a4812fe6ae17617b21e4ef342dcf5dae07818d506d9dc176fbfe65`).
+Runs of 10, 12 and 15 slices kept 98, 98 and 87% of decoded MAPs, and 16, 10 and 3% of no-SCI windows. At 7830, D1's 5 MS/s windows decoded 4 of 181 with an SCI, against 110 of 192 at 10 MS/s. `wide-replay.c` runs `cv2x_detect.h` unchanged on recorded windows. The recorded windows were already selected and packed to 4 bits, so this shows the decision, not what the board would have captured or sent. Not verified on the board or on air. The build is in `toolchain/v2x-fw227/espsoup-build-wide/` (app SHA-256 `e3f5633fa0de5845d15dffd4b459dbef0f03096c0645124cbf17da2c6c2f4f66`, flashed on the internal board 2026-12-04).

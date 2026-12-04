@@ -40,7 +40,7 @@ final class UsbLink extends Thread {
     private final String[] modes;
     static final long ROTATE_MS = 30_000;
     /** Test rotation for drives: firmware defaults, busy sub-channels only, and that with two-part alignment. */
-    static final String[] TEST_MODES = {"", "D1", "A2 D1"};
+    static final String[] TEST_MODES = {"D1 W0", "D1"}; // old vs new wide (MAP) test, firmware wide.patch
 
     UsbLink(UsbManager mgr, UsbDevice device, Sink sink, String[] modes) {
         super("usb-receiver");
