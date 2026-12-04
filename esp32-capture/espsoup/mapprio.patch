@@ -1,0 +1,87 @@
+diff --git a/main/families/c5_c6_c61/c5_opt.h b/main/families/c5_c6_c61/c5_opt.h
+index 8c22a93..5990055 100644
+--- a/main/families/c5_c6_c61/c5_opt.h
++++ b/main/families/c5_c6_c61/c5_opt.h
+@@ -29,6 +29,23 @@ static bool opt_command(char *line) {
+     dm_release_unless_vector(line);
+     if (!strcmp(line, "FWOPT?")) { reply("FWOPT " FWOPT_VERSION " espsoup rx-only C5\n"); return true; }
+     unsigned v2x_gain; char v2x_extra;
++    /* Trailing options, any order. Defaults: narrow selected windows trimmed and wide ones whole, MAP priority on,
++     * packing boost 1 (2x the peak-safe level). " NT" sends everything whole, " TR" trims narrow (the default),
++     * " M0" turns MAP priority off, " X0".." X3" set the boost. "V2XRX G60 X0 M0", "V2XRX AGC", ... */
++    if (!strncmp(line, "V2XRX", 5)) {
++        v2x_notrim = false;
++        v2x_boost = 1;
++        v2x_mapprio = true;
++        for (size_t v2x_len = strlen(line); v2x_len >= 8 && line[v2x_len - 3] == ' '; v2x_len = strlen(line)) {
++            const char *t = line + v2x_len - 2;
++            if (!strcmp(t, "TR")) v2x_notrim = false;
++            else if (!strcmp(t, "NT")) v2x_notrim = true;
++            else if (t[0] == 'X' && t[1] >= '0' && t[1] <= '3') v2x_boost = t[1] - '0';
++            else if (t[0] == 'M' && (t[1] == '0' || t[1] == '1')) v2x_mapprio = t[1] == '1';
++            else break;
++            line[v2x_len - 3] = 0;
++        }
++    }
+     if (!strcmp(line, "V2XRX")) { v2x_run(false, V2X_GAIN); return true; }
+     if (!strcmp(line, "V2XRX AGC")) { v2x_run(true, 0); return true; }
+     if (sscanf(line, "V2XRX G%u %c", &v2x_gain, &v2x_extra) == 1) { v2x_run(false, v2x_gain); return true; }
+diff --git a/main/families/c5_c6_c61/cv2x_rx.h b/main/families/c5_c6_c61/cv2x_rx.h
+index ef0be25..9138d05 100644
+--- a/main/families/c5_c6_c61/cv2x_rx.h
++++ b/main/families/c5_c6_c61/cv2x_rx.h
+@@ -19,6 +19,13 @@ static unsigned v2x_nibble(int value, unsigned shift) {
+ }
+ 
+ /* Keep the RF dump's I/Q orientation and use one scale for both axes. */
++/* Packing boost: shift one less than the window peak needs, i.e. 2x the level, saturating. Peak scaling left the burst
++ * at ~1.5 LSB RMS (stock 2.2.7: ~3.2 with ~2% clipped); re-quantizing v2 data at 0.5x cost 36% of transport blocks. */
++static unsigned v2x_boost = 1;
++/* MAP priority: a narrow selected window is queued only if a whole wide one still fits after it. On the phone at the
++ * Target intersection 43% of selected windows were lost to a full ring and no MAP got through in 2 min. */
++static bool v2x_mapprio = true;
++
+ static void v2x_pack(uint32_t *words, unsigned count) {
+     int sum_i = 0, sum_q = 0;
+     unsigned probes = 0;
+@@ -37,6 +44,7 @@ static void v2x_pack(uint32_t *words, unsigned count) {
+     }
+     unsigned shift = 0;
+     while (peak > (7u << shift)) shift++;
++    shift = shift > v2x_boost ? shift - v2x_boost : 0;
+ 
+     uint8_t *out = (uint8_t *)words;
+     for (unsigned j = 0; j < count; j++) {
+@@ -79,6 +87,8 @@ static void v2x_header(uint8_t *out, uint32_t seq, uint32_t uptime, unsigned n,
+  * 82,760 bytes of heap were free and the largest block was 63,488. */
+ #define V2X_RING 57344u
+ 
++static bool v2x_notrim;   /* "V2XRX ... NT": send selected windows whole, for an on-air A/B of trimming */
++
+ static void v2x_run(bool agc, unsigned gain) {
+     unsigned ring = V2X_RING;
+     if (!ring_open_sz(ring) && !ring_open_sz(ring = 32768)) {
+@@ -97,9 +107,9 @@ static void v2x_run(bool agc, unsigned gain) {
+     rx_ready = false;
+     prepare_rx();
+     char ok[80];
+-    if (agc) snprintf(ok, sizeof(ok), "OK V2XRX gain=agc ring=%u heap=%u\n", ring,
++    if (agc) snprintf(ok, sizeof(ok), "OK V2XRX gain=agc trim=%d boost=%u mapprio=%d ring=%u heap=%u\n", !v2x_notrim, v2x_boost, v2x_mapprio, ring,
+                       (unsigned)heap_caps_get_free_size(MALLOC_CAP_8BIT));
+-    else snprintf(ok, sizeof(ok), "OK V2XRX gain=%u ring=%u heap=%u\n", gain_code, ring,
++    else snprintf(ok, sizeof(ok), "OK V2XRX gain=%u trim=%d boost=%u mapprio=%d ring=%u heap=%u\n", gain_code, !v2x_notrim, v2x_boost, v2x_mapprio, ring,
+                   (unsigned)heap_caps_get_free_size(MALLOC_CAP_8BIT));
+     reply(ok);
+ 
+@@ -127,8 +137,10 @@ static void v2x_run(bool agc, unsigned gain) {
+         if (sel || audit) {
+             /* Selected windows go out cut to their burst; an audit window is whole and only queued when one trimmed
+              * selected window still fits after it, so audits never hold back a selected window. */
+-            unsigned start = 0, n = sel ? v2d_trim(m, V2X_SAMPLES, &start) : V2X_SAMPLES;
++            /* Wide windows (likely MAP) go whole: on air at the Target intersection, trimming everything gave 0 MAP vs 6 untrimmed. */
++            unsigned start = 0, n = sel && !wid && !v2x_notrim ? v2d_trim(m, V2X_SAMPLES, &start) : V2X_SAMPLES;
+             unsigned need = V2X_HEADER + n + (audit ? V2X_HEADER + V2D_KEEP : 0);
++            if (sel && !wid && v2x_mapprio) need += V2X_HEADER + V2X_SAMPLES;
+             if (ring_used() + need <= st_ring_size) {
+                 v2x_pack(DUMP_BUF, V2X_SAMPLES);
+                 const uint8_t *payload = (const uint8_t *)DUMP_BUF + start;

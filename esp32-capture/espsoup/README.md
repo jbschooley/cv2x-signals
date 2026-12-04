@@ -93,3 +93,14 @@ Trim replay: `select-replay raw.bin out.bin` writes the selected windows cut by 
 - A variant that picked the strongest sub-channel whose onset leaves room for a whole subframe gave 35 on gate and 38 on drive 1, so the simpler rule was kept.
 
 Not measured: air performance, the effect of the gain choice at an RSU, and behavior past 5 minutes. The build is in `toolchain/v2x-fw227/espsoup-build-v2/`, with the same partition table as `build/`.
+
+## Packing boost, MAP priority and whole wide windows (`mapprio.patch`)
+
+`mapprio.patch` applies after `usb.patch`. Its defaults are a packing boost of 1, which packs at 2× the peak-safe level with saturation; trimming only narrow selected windows, while wide ones go whole; and MAP priority, where a narrow window is queued only if a whole wide window still fits in the ring after it. Trailing options on any `V2XRX` command switch these per run: ` NT` sends everything whole, ` TR` trims narrow windows, ` M0` turns MAP priority off and ` X0`–` X3` set the boost. The `OK` line reports `trim`, `boost` and `mapprio`.
+
+On air at the Target intersection (intersection 6301), 2026-12-03, internal board, 30 s segments rotating, stock 2.2.7 on the external board alongside:
+
+- **Trimming every selected window:** 142 SPaT and 0 MAP over 150 s. With none trimmed: 124 SPaT and 6 MAP. Wide windows whole, narrow ones trimmed: 162 SPaT and 4 MAP. All three used the old packing level.
+- **Boost and MAP priority (the defaults), 120 s:** 72% of SCI windows gave a transport block, 110 SPaT and 13 MAP. The same with ` M0`: 71%, 192 SPaT, 9 MAP. Stock over the whole 360 s: 32 SPaT, 0 MAP.
+- An offline diagnosis of the earlier v2 windows found the remaining SCI-without-TB windows were mostly subframes cut by the edge of the free-running 1.6 ms window (251 of 407), then low SNR. Packing sat at about 1.5 LSB RMS in the burst, against stock's 3.2. Aligning captures to the 1 ms subframe grid is the next step.
+- A test labelled ` X0 NT` left MAP priority on, so with whole narrow windows only wide windows fitted. Its numbers (18 SPaT, 7 MAP) are not a measure of the old settings.
