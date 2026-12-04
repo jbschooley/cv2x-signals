@@ -33,3 +33,5 @@ captures/
 /cv2x-esp-bench/target/
 # full-flash backups of the receivers (V2X2MAP firmware + device settings): never commit
 /esp32-backup/
+# ESP-IDF install, ESPsoup checkout and firmware build trees (large, local)
+/toolchain/
