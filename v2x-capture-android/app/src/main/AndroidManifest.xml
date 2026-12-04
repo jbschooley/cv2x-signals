@@ -6,12 +6,18 @@
     <!-- live mode: socket to the laptop decoder over adb reverse (localhost) -->
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-feature android:name="android.hardware.bluetooth_le" android:required="true" />
+    <!-- ESPsoup receiver on USB-C (USB OTG host mode) -->
+    <uses-feature android:name="android.hardware.usb.host" android:required="false" />
     <application android:label="V2X Capture" android:theme="@android:style/Theme.DeviceDefault">
-        <activity android:name=".MainActivity" android:exported="true" android:screenOrientation="portrait">
+        <activity android:name=".MainActivity" android:exported="true" android:screenOrientation="portrait" android:launchMode="singleTop">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
+            <intent-filter>
+                <action android:name="android.hardware.usb.action.USB_DEVICE_ATTACHED" />
+            </intent-filter>
+            <meta-data android:name="android.hardware.usb.action.USB_DEVICE_ATTACHED" android:resource="@xml/usb_receiver" />
         </activity>
         <activity android:name=".IntersectionsActivity" android:exported="false" android:label="Drive" android:screenOrientation="portrait" />
     </application>

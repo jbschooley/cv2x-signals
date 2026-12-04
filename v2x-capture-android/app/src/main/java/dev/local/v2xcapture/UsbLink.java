@@ -1,0 +1,169 @@
+package dev.local.v2xcapture;
+
+import android.hardware.usb.UsbConstants;
+import android.hardware.usb.UsbDevice;
+import android.hardware.usb.UsbDeviceConnection;
+import android.hardware.usb.UsbEndpoint;
+import android.hardware.usb.UsbInterface;
+import android.hardware.usb.UsbManager;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
+
+/**
+ * Runs an ESPsoup receiver (ESP32-C5 native USB Serial/JTAG, CDC-ACM) on its own thread with the
+ * built-in USB host API: sends "V2XRX" until ITSQ records flow, hands every byte read to the sink,
+ * and on stop() sends "STOP" and waits up to 4 s for the board's "END V2XRX ..." counters line.
+ * Same host logic as esp32-capture/capture.py --espsoup.
+ */
+final class UsbLink extends Thread {
+    static final int VID = 0x303A, PID = 0x1001; // Espressif USB Serial/JTAG
+
+    interface Sink {
+        /** Raw stream bytes; returns how many complete ITSQ records they finished. */
+        int onData(byte[] chunk);
+        void onStats(String line);
+        void onState(String state);
+        /** The link is done (stopped or detached): close files. */
+        void onEnd();
+    }
+
+    private final UsbManager mgr;
+    final UsbDevice device;
+    private final Sink sink;
+    private volatile boolean stopRequested, detached;
+
+    UsbLink(UsbManager mgr, UsbDevice device, Sink sink) {
+        super("usb-receiver");
+        this.mgr = mgr;
+        this.device = device;
+        this.sink = sink;
+    }
+
+    static boolean isReceiver(UsbDevice d) { return d != null && d.getVendorId() == VID && d.getProductId() == PID; }
+
+    /** Send STOP, record the END line, then close (all on the link thread). */
+    void requestStop() { stopRequested = true; }
+
+    /** The board is gone: close at once, nothing to send. */
+    void detach() { detached = true; }
+
+    @Override
+    public void run() {
+        UsbDeviceConnection conn = null;
+        UsbInterface data = null;
+        try {
+            int comm = -1;
+            UsbEndpoint in = null, out = null;
+            for (int i = 0; i < device.getInterfaceCount(); i++) {
+                UsbInterface f = device.getInterface(i);
+                if (f.getInterfaceClass() == UsbConstants.USB_CLASS_COMM && comm < 0) comm = f.getId();
+                if (f.getInterfaceClass() != UsbConstants.USB_CLASS_CDC_DATA || data != null) continue;
+                for (int e = 0; e < f.getEndpointCount(); e++) {
+                    UsbEndpoint ep = f.getEndpoint(e);
+                    if (ep.getType() != UsbConstants.USB_ENDPOINT_XFER_BULK) continue;
+                    if (ep.getDirection() == UsbConstants.USB_DIR_IN) in = ep; else out = ep;
+                }
+                data = f;
+            }
+            if (data == null || in == null || out == null) { sink.onState("no CDC data interface on this device"); return; }
+            conn = mgr.openDevice(device);
+            if (conn == null) { sink.onState("cannot open USB device (permission?)"); return; }
+            if (!conn.claimInterface(data, true)) { sink.onState("cannot claim USB interface"); return; }
+            if (comm >= 0) {
+                // 115200 8N1 (ignored by USB Serial/JTAG), then DTR and RTS off: their transitions reset the chip
+                byte[] coding = {0x00, (byte) 0xC2, 0x01, 0x00, 0, 0, 8};
+                conn.controlTransfer(0x21, 0x20, 0, comm, coding, coding.length, 1000);
+                conn.controlTransfer(0x21, 0x22, 0, comm, null, 0, 1000);
+            }
+            sink.onState("USB open, waiting for boot");
+
+            byte[] buf = new byte[16384];
+            Lines lines = new Lines();
+            // the board may have just reset: start once it has booted, and again whenever records stop for 5 s
+            long nextStart = System.currentTimeMillis() + 3000, stopAt = 0;
+            while (!detached) {
+                long now = System.currentTimeMillis();
+                if (stopRequested && stopAt == 0) {
+                    write(conn, out, "STOP\n");
+                    stopAt = now + 4000;
+                    sink.onState("stopping");
+                }
+                if (stopAt != 0 && now > stopAt) break;
+                if (stopAt == 0 && now >= nextStart) {
+                    write(conn, out, "V2XRX\n");
+                    nextStart = now + 5000;
+                    sink.onState("sent V2XRX, waiting for records");
+                }
+                int n = conn.bulkTransfer(in, buf, buf.length, 200); // -1 on timeout as well as error
+                if (n <= 0) continue;
+                byte[] chunk = Arrays.copyOf(buf, n);
+                if (sink.onData(chunk) > 0) {
+                    if (stopAt == 0) sink.onState("receiving");
+                    nextStart = System.currentTimeMillis() + 5000;
+                }
+                boolean ended = false;
+                for (String line : lines.feed(chunk)) {
+                    sink.onStats(line);
+                    ended |= line.startsWith("END ");
+                }
+                if (ended && stopAt != 0) break;
+            }
+            sink.onState(detached ? "detached" : "stopped");
+        } catch (RuntimeException e) { // a bad device must not take the app down
+            sink.onState("USB error: " + e);
+        } finally {
+            if (conn != null) {
+                if (data != null) conn.releaseInterface(data);
+                conn.close();
+            }
+            sink.onEnd();
+        }
+    }
+
+    private static void write(UsbDeviceConnection conn, UsbEndpoint out, String s) {
+        byte[] b = s.getBytes(StandardCharsets.US_ASCII);
+        conn.bulkTransfer(out, b, b.length, 1000);
+    }
+
+    /** Finds the board's "OK V2XRX..." and "END V2XRX ..." text lines in the byte stream, across reads. */
+    static final class Lines {
+        private static final byte[][] PREFIXES = {"OK V2XRX".getBytes(StandardCharsets.US_ASCII), "END V2XRX".getBytes(StandardCharsets.US_ASCII)};
+        private static final int MAX_LINE = 256;
+        private byte[] tail = new byte[0];
+
+        List<String> feed(byte[] chunk) {
+            byte[] b = new byte[tail.length + chunk.length];
+            System.arraycopy(tail, 0, b, 0, tail.length);
+            System.arraycopy(chunk, 0, b, tail.length, chunk.length);
+            List<String> out = new ArrayList<>();
+            int keep = Math.max(0, b.length - (PREFIXES[1].length - 1)); // a prefix may straddle reads
+            for (int i = 0; i < b.length; i++) {
+                if (!startsWithPrefix(b, i)) continue;
+                int nl = -1;
+                for (int j = i; j < b.length && j < i + MAX_LINE; j++) if (b[j] == '\n') { nl = j; break; }
+                if (nl < 0) {
+                    if (b.length - i >= MAX_LINE) continue; // no newline: not a status line
+                    keep = Math.min(keep, i); // line not complete yet
+                    break;
+                }
+                out.add(new String(b, i, nl - i, StandardCharsets.US_ASCII).trim());
+                i = nl;
+                keep = Math.max(keep, nl + 1);
+            }
+            tail = Arrays.copyOfRange(b, Math.min(keep, b.length), b.length);
+            return out;
+        }
+
+        private static boolean startsWithPrefix(byte[] b, int i) {
+            outer:
+            for (byte[] p : PREFIXES) {
+                if (i + p.length > b.length) continue;
+                for (int k = 0; k < p.length; k++) if (b[i + k] != p[k]) continue outer;
+                return true;
+            }
+            return false;
+        }
+    }
+}

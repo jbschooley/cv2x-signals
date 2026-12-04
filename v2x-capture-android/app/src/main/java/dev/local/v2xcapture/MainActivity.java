@@ -15,8 +15,15 @@ import android.bluetooth.le.ScanCallback;
 import android.bluetooth.le.ScanFilter;
 import android.bluetooth.le.ScanResult;
 import android.bluetooth.le.ScanSettings;
+import android.app.PendingIntent;
+import android.content.BroadcastReceiver;
+import android.content.Context;
+import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.pm.PackageManager;
 import android.graphics.Typeface;
+import android.hardware.usb.UsbDevice;
+import android.hardware.usb.UsbManager;
 import android.location.Location;
 import android.location.LocationListener;
 import android.location.LocationManager;
@@ -26,6 +33,7 @@ import android.os.Looper;
 import android.os.ParcelUuid;
 import android.view.WindowManager;
 import android.widget.Button;
+import android.widget.CheckBox;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
@@ -47,9 +55,10 @@ import java.util.UUID;
 
 /**
  * Records raw C-V2X captures (ITSQ records) from one or more V2X2MAP ESP32-C5 receivers over BLE,
- * tagged with phone GPS. The V2X2MAP app must be disconnected: each receiver serves one client.
+ * and/or one ESPsoup receiver on USB-C (UsbLink), tagged with phone GPS. The V2X2MAP app must be
+ * disconnected: each receiver serves one client.
  *
- * Output per receiver: Android/data/dev.local.v2xcapture/files/captures/<date-time>/<MAC>/
+ * Output per receiver: Android/data/dev.local.v2xcapture/files/captures/<date-time>/<MAC or "usb">/
  *   raw.bin, records.csv (one row per capture), stats.csv (receiver C-V2X stats every 5 s)
  */
 public class MainActivity extends Activity {
@@ -63,8 +72,14 @@ public class MainActivity extends Activity {
     private static final List<String> SHOWN_STATS = List.of("cvhit", "cvq", "cvtx", "cvdec", "cvsnr", "cvlevel", "cvfloor");
 
     private final Handler ui = new Handler(Looper.getMainLooper());
+    private static final String USB_PERMISSION = "dev.local.v2xcapture.USB_PERMISSION";
     private TextView status;
     private Button toggle;
+    private CheckBox useUsb;
+    private UsbManager usb;
+    private UsbLink usbLink; // UI thread only
+    private final Runnable usbRetry = this::connectUsb;
+    private boolean ble; // BLE scanning this session (off when Bluetooth is off and USB is used)
 
     private BluetoothAdapter adapter;
     private LocationManager locations;
@@ -77,14 +92,14 @@ public class MainActivity extends Activity {
     private final Map<String, Receiver> receivers = Collections.synchronizedMap(new TreeMap<>());
 
     /** One connected (or reconnecting) receiver and its files. */
-    private final class Receiver {
+    private final class Receiver implements UsbLink.Sink {
         final String addr;
         final File dir;
         final ItsqParser parser = new ItsqParser();
         BluetoothGatt gatt;
         OutputStream raw;
         PrintWriter records, stats;
-        String state = "connecting";
+        volatile String state = "connecting";
         long count, gaps, lastSeq = -1, bytes;
         String lastStats = "";
 
@@ -105,18 +120,22 @@ public class MainActivity extends Activity {
             return w;
         }
 
-        synchronized void onData(byte[] value) {
-            if (raw == null) return;
+        UsbLink link; // set for the USB receiver while its link runs; the link closes us when done
+
+        @Override
+        public synchronized int onData(byte[] value) {
+            if (raw == null) return 0;
             try {
                 raw.write(value);
                 raw.flush();
             } catch (IOException e) {
                 state = "write failed: " + e.getMessage();
-                return;
+                return 0;
             }
             bytes += value.length;
             Location fix = lastFix;
-            for (ItsqParser.Record r : parser.feed(value)) {
+            List<ItsqParser.Record> done = parser.feed(value);
+            for (ItsqParser.Record r : done) {
                 LiveDecoder.offer(r); // decoded only while the drive view is in phone mode
                 if (lastSeq >= 0 && r.seq != lastSeq + 1) gaps++;
                 lastSeq = r.seq;
@@ -129,9 +148,11 @@ public class MainActivity extends Activity {
                         fix == null ? "" : String.format(Locale.US, "%.1f", fix.getSpeed()));
             }
             records.flush();
+            return done.size();
         }
 
-        synchronized void onStats(String s) {
+        @Override
+        public synchronized void onStats(String s) {
             if (stats == null) return;
             stats.println(Instant.now() + ",\"" + s.trim() + "\"");
             stats.flush();
@@ -141,6 +162,19 @@ public class MainActivity extends Activity {
                 if (SHOWN_STATS.contains(k)) out.append(kv).append(' ');
             }
             lastStats = out.toString().trim();
+        }
+
+        @Override
+        public void onState(String s) { state = s; ui.post(MainActivity.this::render); }
+
+        @Override
+        public void onEnd() {
+            close();
+            ui.post(() -> {
+                if (usbLink == link) usbLink = null;
+                if (recording && useUsb.isChecked()) ui.postDelayed(usbRetry, 2000); // replugged / restart
+                render();
+            });
         }
 
         synchronized void close() {
@@ -158,8 +192,15 @@ public class MainActivity extends Activity {
     protected void onCreate(Bundle b) {
         super.onCreate(b);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        // plugged in while another screen (the drive view) was on top: the running instance takes it
+        if (UsbManager.ACTION_USB_DEVICE_ATTACHED.equals(getIntent().getAction()) && !isTaskRoot()) { finish(); return; }
         adapter = getSystemService(BluetoothManager.class).getAdapter();
         locations = getSystemService(LocationManager.class);
+        usb = getSystemService(UsbManager.class);
+        IntentFilter usbEvents = new IntentFilter(UsbManager.ACTION_USB_DEVICE_ATTACHED);
+        usbEvents.addAction(UsbManager.ACTION_USB_DEVICE_DETACHED);
+        usbEvents.addAction(USB_PERMISSION);
+        registerReceiver(usbReceiver, usbEvents, Context.RECEIVER_NOT_EXPORTED);
 
         LinearLayout col = new LinearLayout(this);
         col.setOrientation(LinearLayout.VERTICAL);
@@ -173,10 +214,14 @@ public class MainActivity extends Activity {
         status.setTextIsSelectable(true);
         ScrollView scroll = new ScrollView(this);
         scroll.addView(status);
+        useUsb = new CheckBox(this);
+        useUsb.setText("USB receiver (ESPsoup ESP32-C5 on USB-C)");
+        useUsb.setChecked(true);
         Button intersections = new Button(this);
         intersections.setText("Drive view");
         intersections.setOnClickListener(v -> startActivity(new android.content.Intent(this, IntersectionsActivity.class)));
         col.addView(toggle);
+        col.addView(useUsb);
         col.addView(intersections);
         col.addView(scroll);
         setContentView(col);
@@ -192,7 +237,8 @@ public class MainActivity extends Activity {
                 return;
             }
         }
-        if (adapter == null || !adapter.isEnabled()) { setNote("turn Bluetooth on first"); return; }
+        ble = adapter != null && adapter.isEnabled();
+        if (!ble && !useUsb.isChecked()) { setNote("turn Bluetooth on first"); return; }
         String ts = new SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(new Date());
         sessionDir = new File(getExternalFilesDir(null), "captures/" + ts);
         recording = true;
@@ -200,7 +246,8 @@ public class MainActivity extends Activity {
         try {
             locations.requestLocationUpdates(LocationManager.GPS_PROVIDER, 1000, 0, gpsListener, Looper.getMainLooper());
         } catch (SecurityException ignored) { }
-        scan();
+        if (ble) scan(); else setNote("Bluetooth off: USB receiver only");
+        if (useUsb.isChecked()) connectUsb();
         ui.postDelayed(statsPoll, 5000);
         ui.postDelayed(tick, 1000);
     }
@@ -211,10 +258,14 @@ public class MainActivity extends Activity {
         ui.removeCallbacks(statsPoll);
         ui.removeCallbacks(rescan);
         ui.removeCallbacks(tick);
+        ui.removeCallbacks(usbRetry);
         locations.removeUpdates(gpsListener);
         stopScan();
         synchronized (receivers) {
-            for (Receiver r : receivers.values()) { r.close(); r.state = "stopped"; }
+            for (Receiver r : receivers.values()) {
+                if (r.link != null && r.link.isAlive()) r.link.requestStop(); // sends STOP, then closes r
+                else { r.close(); r.state = "stopped"; }
+            }
         }
         setNote("stopped");
     }
@@ -222,7 +273,14 @@ public class MainActivity extends Activity {
     @Override
     protected void onDestroy() {
         if (recording) stop();
+        if (usb != null) unregisterReceiver(usbReceiver);
         super.onDestroy();
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) { // plugged in while this screen was on top (singleTop)
+        super.onNewIntent(intent);
+        if (recording && useUsb.isChecked()) connectUsb();
     }
 
     @Override
@@ -230,6 +288,53 @@ public class MainActivity extends Activity {
         for (int r : results) if (r != PackageManager.PERMISSION_GRANTED) { setNote("permissions denied"); return; }
         start();
     }
+
+    // ── USB ──────────────────────────────────────────────────────────────
+
+    /** Start the USB receiver if one is plugged in, asking for permission first if needed. */
+    private void connectUsb() {
+        if (!recording || usbLink != null) return;
+        UsbDevice dev = null;
+        for (UsbDevice d : usb.getDeviceList().values()) if (UsbLink.isReceiver(d)) dev = d;
+        if (dev == null) return;
+        if (!usb.hasPermission(dev)) {
+            Intent i = new Intent(USB_PERMISSION).setPackage(getPackageName());
+            usb.requestPermission(dev, PendingIntent.getBroadcast(this, 0, i, PendingIntent.FLAG_MUTABLE));
+            return;
+        }
+        Receiver r;
+        synchronized (receivers) {
+            Receiver old = receivers.get("usb");
+            try {
+                r = new Receiver("usb");
+            } catch (IOException e) {
+                setNote("cannot open files for usb: " + e.getMessage());
+                return;
+            }
+            if (old != null) { r.count = old.count; r.gaps = old.gaps; r.lastSeq = old.lastSeq; r.bytes = old.bytes; }
+            receivers.put("usb", r);
+        }
+        r.state = "opening USB";
+        usbLink = r.link = new UsbLink(usb, dev, r);
+        usbLink.start();
+        render();
+    }
+
+    private final BroadcastReceiver usbReceiver = new BroadcastReceiver() {
+        @Override
+        public void onReceive(Context c, Intent i) {
+            UsbDevice dev = i.getParcelableExtra(UsbManager.EXTRA_DEVICE, UsbDevice.class);
+            if (!UsbLink.isReceiver(dev)) return;
+            if (UsbManager.ACTION_USB_DEVICE_DETACHED.equals(i.getAction())) {
+                if (usbLink != null && usbLink.device.equals(dev)) usbLink.detach(); // files closed by the link
+            } else if (USB_PERMISSION.equals(i.getAction()) && !i.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false)) {
+                setNote("USB permission denied");
+            } else if (recording && useUsb.isChecked()) {
+                connectUsb();
+            }
+            render();
+        }
+    };
 
     // ── BLE ──────────────────────────────────────────────────────────────
 
@@ -400,6 +505,9 @@ public class MainActivity extends Activity {
         }
         sb.append(String.format(Locale.US, "%nfiles%n%s%n%nClose the V2X2MAP app first: each receiver only serves one connection.",
                 sessionDir == null ? "-" : sessionDir.getAbsolutePath()));
+        if (!recording && useUsb.isChecked()) {
+            for (UsbDevice d : usb.getDeviceList().values()) if (UsbLink.isReceiver(d)) sb.append("\n\nUSB receiver plugged in.");
+        }
         status.setText(sb.toString());
     }
 }
