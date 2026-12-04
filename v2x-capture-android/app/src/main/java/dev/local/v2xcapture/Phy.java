@@ -128,7 +128,9 @@ final class Phy {
                 fft(buf, N);
                 // the half-subcarrier shift restarts at each symbol's CP end (36.211 5.6) but was applied
                 // as one continuous mix: undo the resulting per-symbol phase
-                double ph = Math.PI * a / N, cr = Math.cos(ph) * s, ci = Math.sin(ph) * s;
+                // a capture centred off the channel (foff != 0) also carries its integer offset K continuously: K + 1
+                // bins more than a centred one (K = -1). Same fix as cv2x-rs Subframe::prepare.
+                double ph = Math.PI * Math.floorMod((long) a * (1 + 2 * (K + 1)), 2L * N) / N, cr = Math.cos(ph) * s, ci = Math.sin(ph) * s;
                 double[] g = new double[2 * N];
                 for (int k = 0; k < N; k++) { // fftshift
                     int src = (k + N / 2) % N;
