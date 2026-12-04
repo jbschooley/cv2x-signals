@@ -75,7 +75,7 @@ and `phonetest-20261203-211912/` (gitignored).
 - **SPaT cadence on the phone:** 0.65/s, median gap 0.9 s, 28% of gaps over 2 s, max 9.5 s. 6301's greens
   are actuated: minEnd is now and maxEnd is ~18 s out, so yellow onset can't be predicted. UDOT sends no
   likelyTime or confidence (0 of 1,243 states). Yellow → red is firm, ~4.1 s.
-- **Green timing by intersection, from all recordings:** firm (yellow predictable) at 6406, 6427, 6454, 6456 and
+- **Green timing by intersection** (drive-captures plus the early 2026-12-03 captures; tonight's later runs weren't scanned yet): firm (yellow predictable) at 6406, 6427, 6454, 6456 and
   6625, and nearly all of 6408. Mixed at 6619, 6407, 6512 and 6155. Mostly actuated at 6213, 6628, 6624, 6511,
   6515, 6317, 6395 and 6301. Yellows seen are mostly 3–4 s.
 - **MAP decoder fix:** node-LatLon points were skipped, so 6301's westbound through lanes had one point
