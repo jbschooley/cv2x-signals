@@ -87,6 +87,32 @@ and `phonetest-20261203-211912/` (gitignored).
   - Each aligned window holds one subframe against ~1.6 for free-running, so the rare MAP suffers.
   - Next: aligned two-subframe windows.
 
+## Highway drive, 2026-12-04 (phone, combined build, modes rotated every 30 s)
+
+Internal board on the phone, `UsbLink.TEST_MODES` (default, D1, A2 D1), 63 min, 59,574 records. Recording:
+`esp32-capture/captures/phone-pulls/20261204-070132/` (gitignored). Decoded per 30 s segment with `audit`.
+
+| Mode | Segments | Lost of selected | TB | SPaT | MAP |
+| --- | --- | --- | --- | --- | --- |
+| default | 42 | 49% | 175 | 147 | 2 |
+| D1 | 42 | 7.5% | 205 | 175 | 3 |
+| A2 D1 | 41 | 6.2% | 171 | 137 | 1 |
+
+- D1 decodes on air and ends most USB losses, but captures ~22% fewer windows/s than default (not seen on the
+  bench). A2 locked (37,057 aligned windows) without a gain over D1. The modes take turns along the road, so
+  the differences are within what location alone can explain.
+- **No MAP in 9 min parked at UDOT 7830** (14:33–14:42 UTC), while its SPaT decoded throughout. Per-window SCI
+  diagnosis (`cv2x-rs/examples/sci_diag.rs`):
+  - 7830 sends SPaT on 3 sub-channels (MCS 7). Its only 10-sub-channel transmissions (MCS 11, 3 SCIs in 9 min, none
+    decoded) are probably its MAP. 6301's decoded MAPs used 4, 5 or 10.
+  - D1's 5 MS/s windows decoded 4 of 181 with an SCI (3-sub-channel SPaT, and the 10-sub-channel transmissions the
+    board counted as 1–2 busy sub-channels); 10 MS/s windows decoded 110 of 192.
+  - The board's wide test (4 adjacent sub-channels at 10x) flagged 32% of selected windows with no SCI as wide:
+    short broadband bursts, under 0.8 ms in 99.6% of them. Under MAP priority they filled the USB link.
+  - Fix in `esp32-capture/espsoup/wide.patch` (replay only, not yet on air): wide = 4+ sub-channels at 3x and
+    whole-band energy on for 520 us; D1 never below 10 MS/s. Replay (`wide-replay.c`): 98% of decoded MAPs
+    still wide, no-SCI windows wide 32% -> 5%.
+
 ## What works
 
 - **Reception:** V2X2MAP ESP32-C5 receivers (firmware 2.2.7, C-V2X mode, 5915 MHz / channel 183)

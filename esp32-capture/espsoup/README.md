@@ -167,3 +167,21 @@ The replay understates the firmware in one way. It filters windows that were alr
 ## Combined build: alignment plus busy sub-channels (`band-align2.patch`)
 
 `band-align2.patch` is `band.patch` ported on top of `align.patch` and `align2.patch`. Apply it in place of `band.patch`, in this order: `cv2x`, `select`, `usb`, `mapprio`, `align`, `align2`, `band-align2`. The order was checked to reproduce the combined tree exactly. In ` A2` mode each part is narrowed on its own. The filter writes its output in place, from the part's trim start to start + n/d, which stays below sample 11,650 in part 0. Part 1's samples begin near 20,000, so the parts cannot overwrite each other. The build is in `toolchain/v2x-fw227/espsoup-build-combo/` and is valid by `esptool image-info`, using 90% of the app partition. All options stay off by default, so plain `V2XRX` behaves as `mapprio.patch`. Untested on the board: run `fieldtest.py --modes ",A2,D1,A2 D1"` on the bench for captures/s, then at an intersection.
+
+## Wide windows by burst length, D1 at 10 MS/s (`wide.patch`)
+
+`wide.patch` applies after `band-align2.patch`. It changes two decisions and nothing else.
+
+- **Wide (likely MAP)** now needs at least 4 sub-channels at 3x their quiet level, not necessarily adjacent, and whole-band energy above 2.5x the mean of the window's 4 quietest slices for 13 slices (520 µs) in a row (`v2d_wide` in `cv2x_detect.h`). The old test, 4 adjacent sub-channels at 10x, missed 10-sub-channel transmissions at UDOT 7830, probably its MAP (too weak per sub-channel; 3 SCIs in 9 min, none decoded) and flagged short broadband bursts. Firmware sub-channel 2 also reads weak in most windows, which broke adjacent runs.
+- **D1** never decimates to 5 MS/s: `v2b_plan` gets a minimum run of 3, so narrow windows go out at 10 MS/s.
+
+Evidence, 2026-12-04 highway drive at 7830 and the 2026-12-03 phone sessions at 6301, with the true allocation from the decoded SCI (`cv2x-rs/examples/sci_diag.rs`):
+
+| Selected 20 MS/s windows (4,000+ samples) | Count | Wide, old test | Wide, `v2d_wide` |
+| --- | --- | --- | --- |
+| MAP decoded | 53 | 96% | 98% |
+| MAP SCI, no TB | 28 | | 39% |
+| Narrow SCI | 694 | 27% | 63% |
+| No SCI | 6,596 | 32% | 5% |
+
+Runs of 10, 12 and 15 slices kept 98, 98 and 87% of decoded MAPs, and 16, 10 and 3% of no-SCI windows. At 7830, D1's 5 MS/s windows decoded 4 of 181 with an SCI, against 110 of 192 at 10 MS/s. `wide-replay.c` runs `cv2x_detect.h` unchanged on recorded windows. The recorded windows were already selected and packed to 4 bits, so this shows the decision, not what the board would have captured or sent. Not verified on the board or on air. The build is in `toolchain/v2x-fw227/espsoup-build-wide/` (app SHA-256 `1b6c16b791a4812fe6ae17617b21e4ef342dcf5dae07818d506d9dc176fbfe65`).

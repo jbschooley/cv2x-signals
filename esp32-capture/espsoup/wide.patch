@@ -1,0 +1,90 @@
+diff --git a/main/families/c5_c6_c61/cv2x_detect.h b/main/families/c5_c6_c61/cv2x_detect.h
+index 039d110..b9f7726 100644
+--- a/main/families/c5_c6_c61/cv2x_detect.h
++++ b/main/families/c5_c6_c61/cv2x_detect.h
+@@ -73,11 +73,13 @@ static uint64_t v2d_on[V2D_NSUB], v2d_lo[V2D_NSUB];
+ static unsigned v2d_tpk[V2D_NSUB];
+ static int v2d_dci, v2d_dcq;
+ static uint64_t v2d_thr;   /* onset threshold from the last v2d_onset */
++static unsigned v2d_ns;    /* slices in the last v2d_select */
+ 
+ /* Per sub-channel: 10 x (strongest sustained 360 us) / (quietest FFT), into ratio10[]. Returns the largest. */
+ static unsigned v2d_select(const uint32_t *w, unsigned n, unsigned ratio10[V2D_NSUB]) {
+     unsigned ns = n / V2D_SLICE;
+     if (ns > V2D_MAXSL) ns = V2D_MAXSL;
++    v2d_ns = ns;
+     int si = 0, sq = 0, k = 0;
+     for (unsigned j = 0; j < n; j += 16, k++) { si += v2d_i(w[j]); sq += v2d_q(w[j]); }
+     int dci = si / k, dcq = sq / k;
+@@ -108,11 +110,32 @@ static unsigned v2d_select(const uint32_t *w, unsigned n, unsigned ratio10[V2D_N
+     return top;
+ }
+ 
+-/* Widest run of adjacent sub-channels at or above k10. */
+-static unsigned v2d_width(const unsigned ratio10[V2D_NSUB], unsigned k10) {
+-    unsigned best = 0, cur = 0;
+-    for (int m = 0; m < V2D_NSUB; m++) { cur = ratio10[m] >= k10 ? cur + 1 : 0; if (cur > best) best = cur; }
+-    return best;
++/* Likely MAP, from the last v2d_select: at least 4 sub-channels at 3x their quiet level, and whole-band energy above 2.5x
++ * the mean of its 4 quietest slices for 13 slices (520 us) in a row. Energy breadth alone (4 adjacent at 10x) also took
++ * 32% of the selected 20 MS/s windows with no SCI (short broadband bursts), which filled the USB link at intersection
++ * 7830; in a replay of the 2026-12-03/04 recordings this keeps 98% of decoded MAPs (as before) and 5% of those windows.
++ * Runs of 10/12/15 slices kept 98/98/87% of MAPs and 16/10/3% of them. 7830's 10-sub-channel transmissions (probably its
++ * MAP; 3 SCIs seen in 9 min, none decoded) were too weak per sub-channel for 10x and went out narrow. */
++#define V2D_WIDE_K10 30u
++#define V2D_WIDE_RUN 13u
++static bool v2d_wide(const unsigned ratio10[V2D_NSUB]) {
++    unsigned busy = 0;
++    for (int m = 0; m < V2D_NSUB; m++) busy += ratio10[m] >= V2D_WIDE_K10;
++    if (busy < 4 || v2d_ns < V2D_WIDE_RUN) return false;
++    uint64_t tot[V2D_MAXSL], q[4] = {UINT64_MAX, UINT64_MAX, UINT64_MAX, UINT64_MAX};
++    for (unsigned t = 0; t < v2d_ns; t++) {
++        uint64_t e = 0;
++        for (int m = 0; m < V2D_NSUB; m++) e += v2d_e[t][m];
++        tot[t] = e;
++        for (int k = 0; k < 4; k++) if (e < q[k]) { uint64_t x = q[k]; q[k] = e; e = x; }   /* 4 smallest, sorted */
++    }
++    uint64_t thr = (q[0] + q[1] + q[2] + q[3]) * 5 / 8 + 1;   /* 2.5 x their mean */
++    unsigned run = 0;
++    for (unsigned t = 0; t < v2d_ns; t++) {
++        run = tot[t] > thr ? run + 1 : 0;
++        if (run >= V2D_WIDE_RUN) return true;
++    }
++    return false;
+ }
+ 
+ /* First slice of sub-channel m's burst from the last v2d_select: walk back from its strongest stretch while slices stay
+diff --git a/main/families/c5_c6_c61/cv2x_rx.h b/main/families/c5_c6_c61/cv2x_rx.h
+index 52e094f..99e790d 100644
+--- a/main/families/c5_c6_c61/cv2x_rx.h
++++ b/main/families/c5_c6_c61/cv2x_rx.h
+@@ -89,8 +89,9 @@ static void v2x_header(uint8_t *out, uint32_t seq, uint32_t uptime, unsigned n,
+ #define V2X_RING 57344u
+ 
+ static bool v2x_notrim;   /* "V2XRX ... NT": send selected windows whole, for an on-air A/B of trimming */
+-/* "V2XRX ... D1": narrow selected windows go out as their busy sub-channels only (cv2x_band.h), at 5 or 10 MS/s with
+- * the centre offset in the header; a replay of 2026-12-03 windows kept 91-94% of SPaT at a quarter of the bytes. */
++/* "V2XRX ... D1": narrow selected windows go out as their busy sub-channels only (cv2x_band.h), at 10 MS/s with the
++ * centre offset in the header. Never 5 MS/s: on air at intersection 7830 (2026-12-04) 4 of 181 5 MS/s windows with an
++ * SCI decoded (3-sub-channel SPaT; 10-sub-channel, probably MAP, counted as 1-2 busy), against 110 of 192 at 10 MS/s. */
+ static bool v2x_band;
+ /* Subframe alignment ("V2XRX ... A1"; off by default until a bench run shows its cost in captures/s): once the grid
+  * tracker has locked onto the onsets of strong bursts, each capture starts V2X_LEAD us before a subframe boundary, so the
+@@ -170,7 +171,7 @@ static void v2x_run(bool agc, unsigned gain) {
+             /* The selector runs on every window, so selected windows that find no room are counted as lost. */
+             unsigned r[V2D_NSUB], top = v2d_select(w, nwin, r), m = 0;
+             for (unsigned k = 1; k < V2D_NSUB; k++) if (r[k] > r[m]) m = k;
+-            bool sel = top >= V2X_K10, wid = sel && v2d_width(r, V2X_K10) >= 4;   /* MAP used 4-10 sub-channels */
++            bool sel = top >= V2X_K10, wid = sel && v2d_wide(r);   /* MAP used 4-10 sub-channels */
+             bool audit = !part && !sel && seq % V2X_AUDIT == 0;
+             if (sel && top >= V2X_ONSET_K10) {   /* before v2x_pack, which overwrites the samples */
+                 unsigned k = v2d_onset_fine(w, m);
+@@ -186,7 +187,7 @@ static void v2x_run(bool agc, unsigned gain) {
+                 /* Wide windows (likely MAP) go whole: on air at the Target intersection, trimming everything gave 0 MAP vs 6 untrimmed. */
+                 unsigned start = 0, n = sel && !wid && !v2x_notrim ? v2d_trim(m, nwin, &start) : nwin;
+                 int c = 0;
+-                unsigned d = sel && !wid && v2x_band ? v2b_plan(r, m, V2X_K10, 2, &c) : 1, sent = v2b_len(n, d);
++                unsigned d = sel && !wid && v2x_band ? v2b_plan(r, m, V2X_K10, 3, &c) : 1, sent = v2b_len(n, d);
+                 unsigned need = V2X_HEADER + sent + (audit ? V2X_HEADER + V2D_KEEP : 0);
+                 if (sel && !wid && v2x_mapprio) need += V2X_HEADER + V2X_SAMPLES;
+                 if (ring_used() + need <= st_ring_size) {
