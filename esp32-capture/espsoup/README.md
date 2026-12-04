@@ -59,3 +59,37 @@ Evidence comes from offline analysis of the 2026-12-03 recordings, decoded with 
 - **Not built: subframe-aligned capture.** Decoded timing confirms a common 1 ms grid. Of SCI pairs within 2 s, 151 of 174 (gate) and 130 of 139 (drive 1) were within ±20 µs, and the board clock drifted 0.3–4 µs/s. Whole-band energy edges matched the grid only 15–60% of the time, though. Off-grid edges were on average rises of 4–8 dB across the whole band, and the ones inspected carried large DC components, which fits AGC behavior. A phase-voting tracker replayed on the recorded windows locked late or wrongly. Retest edge-based alignment after the fixed gain is in place.
 
 `select-replay.c` runs `cv2x_detect.h` unchanged on recorded windows. The replay re-scores windows that were recorded, re-expanding the 4-bit samples. It cannot reproduce triggering on airtime that was never recorded. It also cannot measure the effect of the fixed gain, the selector's CPU time on the ESP32-C5, or the resulting capture rate. The image built and passed `esptool image-info`. On the bench (internal board, no C-V2X signal in range) it reported `OK V2XRX gain=60` and ran for about 75 s: `captured=18010 queued=783 full=9937 skipped=7290 selected=661 wide=71 failed=0`. The large `full` count means the 32 KB USB ring, which holds one window, dropped captures while a window drained. It has not been tested on air.
+
+## Gain command and USB delivery (`usb.patch`)
+
+`usb.patch` applies after `cv2x.patch` and `select.patch`. Commands: `V2XRX` (fixed gain 60), `V2XRX G<n>` (fixed gain index n, clamped to the calibrated maximum; on this board `G200` gave 83) and `V2XRX AGC` (hardware AGC). Malformed forms such as `V2XRX Gx` get `ERR command`. The reply is `OK V2XRX gain=<n|agc> ring=<bytes> heap=<free bytes>`. `capture.py` still sends plain `V2XRX`.
+
+- **The selector runs on every window.** Before this patch, a full USB buffer skipped selection, so lost selected windows went uncounted. The `END` line adds `lost=` (selected windows that found no room). `full` now counts selected or audit windows that found no room.
+- **57,344-byte USB ring** in place of 32,768. With the select build idle, `HEAP?` showed 82,760 bytes free and a largest block of 63,488. After the ring is allocated, 25,204 bytes are free. The ring indices are reduced modulo the size, and both counters are moved back by whole rings every 16 MB so they never reach 2^32.
+- **Selected windows go first.** An audit window (every 64th, unselected) is queued only if one trimmed selected window still fits after it.
+- **Selected windows are trimmed.** The selector picks its strongest sub-channel. Its burst onset is the first 40 µs slice of a run that stays above the geometric mean of the burst level and the quiet level, found by walking back at most 16 slices from the strongest stretch. The record keeps 23,200 samples (1.16 ms): 120 µs before the onset slice, the 1 ms subframe, and 40 µs after. It keeps fewer when the window ends first. The window is sent whole when the burst starts in the first slice or no onset is found. Audit windows are always whole. Packing, scale and DC still use the whole window.
+- **Header changes.** The `ITSQ` layout is unchanged in size. Bytes 32–33 give the samples sent, and bytes 34–35 stay at the 32,000-sample window. Bytes 40–41 (new) give the sample in the window where the record starts. Bytes 12–15 give the uptime of the first sample sent, which is the capture start plus start/20 µs; start is a multiple of 20. The CRC at 36 covers the samples sent.
+
+Bench, internal board, no C-V2X signal, `capture.py`, gain 60:
+
+| | select build (61 s) | `usb.patch` (299 s) |
+| --- | --- | --- |
+| captured/s | 232 | 166 |
+| records/s delivered | 10.7 | 16.6 |
+| selected delivered/s | 9.5 | 15.2 |
+| selected lost | not counted (8,416 windows skipped unexamined while full; about 840 if 10% were selected) | 226 of 4,759 (4.7%) |
+| USB payload | 344 kB/s | 416 kB/s |
+| mean bytes/record | 32,044 | 25,029 (2,907 of 4,968 trimmed) |
+| capture failures, CRC errors | 0, 0 | 0, 0 |
+
+Captured/s falls because the selector now runs on every window. The select build examined only 95 windows/s; this patch examines all 166. An earlier 299 s run of the same source gave 163 lost of 4,376 selected, with 0 failures and 0 CRC errors. Selected rates depend on gain: in 5 s runs, 15 were selected at `G40`, 109 at `G200` (83) and 118 with `AGC`.
+
+Trim replay: `select-replay raw.bin out.bin` writes the selected windows cut by the firmware's `v2d_trim`. Each window was decoded with cv2x-rs before and after:
+
+- Stock 2.2.7 20 MS/s windows (`drive-20261203-181116-gate/stock`, `ext-stock`): 152 windows, 116 MAP blocks before and after, byte-identical. Stock windows start at the burst, so no window with a block was trimmed.
+- Gate prototype (`gate`, 23,515 windows): 26 blocks before. After trimming, 23 were kept byte-identical, 3 were lost and 23 new ones decoded, for 46 total. Applying the trim to every window, not just selected ones, gave 45.
+- Ungated drive 1 (`side-by-side-20261203-170618/proto4`, 17,249 windows): 33 blocks before. After trimming, 30 were kept byte-identical, 3 were lost and 8 new ones decoded, for 38 total.
+- Two of the drive-1 losses kept the whole burst in the span, so they look like marginal decodes that the timing search flips. The third was cut to a persistent interferer in sub-channel 9, which outranked the real burst. The gate losses were not inspected. Several new blocks came from short tails that begin up to 0.92 ms into the window and keep 13,600 samples.
+- A variant that picked the strongest sub-channel whose onset leaves room for a whole subframe gave 35 on gate and 38 on drive 1, so the simpler rule was kept.
+
+Not measured: air performance, the effect of the gain choice at an RSU, and behavior past 5 minutes. The build is in `toolchain/v2x-fw227/espsoup-build-v2/`, with the same partition table as `build/`.
