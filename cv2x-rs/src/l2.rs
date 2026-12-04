@@ -607,8 +607,13 @@ fn generic_lane(b: &mut Bits, lat0: f64, lon0: f64) -> R<Option<Lane>> {
                 y += lo + b.bits(w)? as i64;
                 pts.push(offset(lat0, lon0, x, y));
             } else if kind == 6 {
-                b.bits(32)?; // node-LatLon: not used for lanes here
-                b.bits(31)?;
+                // node-LatLon (Node-LLmD-64b: lon, then lat, 1e-7 degrees): an absolute point. Later XY nodes are
+                // offsets from it. UDOT 6301's westbound through lanes use one after their first XY node.
+                let lon = (b.bits(32)? as i64 - 1_799_999_999) as f64 / 1e7;
+                let lat = (b.bits(31)? as i64 - 900_000_000) as f64 / 1e7;
+                x = libm::round((lon - lon0) * 111_320.0 * libm::cos(lat0.to_radians()) * 100.0) as i64;
+                y = libm::round((lat - lat0) * 111_320.0 * 100.0) as i64;
+                pts.push(offset(lat0, lon0, x, y));
             } else {
                 b.regional()?;
             }

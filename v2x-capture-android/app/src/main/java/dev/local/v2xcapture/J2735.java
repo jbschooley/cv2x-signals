@@ -436,7 +436,12 @@ final class J2735 {
                     x += lo + b.bits(w);
                     y += lo + b.bits(w);
                     pts.add(offset(lat0, lon0, x, y));
-                } else if (kind == 6) { b.bits(32); b.bits(31); } // node-LatLon: not used for lanes here
+                } else if (kind == 6) { // node-LatLon (lon, then lat, 1e-7 deg): absolute; later XY nodes offset from it
+                    double lon = (b.bits(32) - 1_799_999_999L) / 1e7, lat = (b.bits(31) - 900_000_000L) / 1e7;
+                    x = Math.round((lon - lon0) * 111320.0 * Math.cos(Math.toRadians(lat0)) * 100.0);
+                    y = Math.round((lat - lat0) * 111320.0 * 100.0);
+                    pts.add(offset(lat0, lon0, x, y));
+                }
                 else b.regional();
                 if (attrs) nodeAttributes(b);
                 if (next) b.skipAdditions();
