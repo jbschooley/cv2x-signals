@@ -1,0 +1,210 @@
+--- a/main/families/c5_c6_c61/c5_opt.h
++++ b/main/families/c5_c6_c61/c5_opt.h
+@@ -28,7 +28,8 @@
+ static bool opt_command(char *line) {
+     dm_release_unless_vector(line);
+     if (!strcmp(line, "FWOPT?")) { reply("FWOPT " FWOPT_VERSION " espsoup rx-only C5\n"); return true; }
+-    if (!strcmp(line, "V2XRX")) { v2x_run(); return true; }
++    if (!strcmp(line, "V2XRX")) { v2x_run(false); return true; }
++    if (!strcmp(line, "V2XRX AGC")) { v2x_run(true); return true; }
+     return engine_command(line) || dsp_command(line) || dccal_command(line) || parlio_command(line) ||
+            cont_command(line) || demod_command(line);
+ }
+--- a/main/families/c5_c6_c61/cv2x_rx.h
++++ b/main/families/c5_c6_c61/cv2x_rx.h
+@@ -65,20 +65,38 @@
+     v2x_put_le(out + 36, crc, 4);
+ }
+ 
+-static void v2x_run(void) {
++#include "cv2x_detect.h"
++
++/* Selection threshold, x10: some sub-channel holds 360 us of energy 10x its quietest FFT. In a host replay
++ * (esp32-capture/espsoup/select-replay.c) of the 2026-12-03 ungated drive windows it passed 18.5% of windows and kept
++ * 31 of 33 transport blocks and all 27 SPaT/MAP; the whole-band burst gate passed 29.2% for the same 31 and 27. */
++#define V2X_K10 100u
++#define V2X_AUDIT 64u   /* every 64th window is offered unselected: a noise reference and a check on the selector */
++#define V2X_GAIN 60u    /* fixed RX gain index; V2X2MAP 2.2.7 reported cvgain=60 in all 721 saved stats lines */
++
++static void v2x_run(bool agc) {
+     if (!ring_open_sz(32768)) {
+         reply("ERR v2x_memory\n");
+         return;
+     }
++    /* ESPsoup measured that the hardware AGC changes the gain inside packets; the 2026-12-03 prototype windows
++     * (hardware AGC) had >1.5 dB symbol-to-symbol power steps in 13-28% of subframes with a decoded SCI, stock 0-2%. */
++    burst_gain_mode_t mode_saved = gain_mode;
++    unsigned code_saved = gain_code;
++    gain_mode = agc ? GAIN_HARDWARE : GAIN_MANUAL;
++    if (!agc) gain_code = V2X_GAIN;
+     frequency_mhz = V2X_MHZ;
+     c5_khz_offset = 0;
+     c5_tune_method = 4;
+     rx_ready = false;
+     prepare_rx();
+-    reply("OK V2XRX\n");
++    char ok[40];
++    if (agc) snprintf(ok, sizeof(ok), "OK V2XRX gain=agc\n");
++    else snprintf(ok, sizeof(ok), "OK V2XRX gain=%u\n", gain_code);
++    reply(ok);
+ 
+     static uint32_t seq;
+-    uint32_t captured = 0, queued = 0, full = 0, failed = 0;
++    uint32_t captured = 0, queued = 0, full = 0, failed = 0, skipped = 0, selected = 0, wide = 0;
+     unsigned last_tail = 0;
+     int64_t last_progress = esp_timer_get_time();
+     const char *reason = "stop";
+@@ -91,13 +109,22 @@
+         }
+         captured++;
+         seq++;
+-        /* shortcut: use the USB budget for unfiltered windows; add a validated burst selector once we have paired RF captures. */
+         if (ring_used() + V2X_HEADER + V2X_SAMPLES <= st_ring_size) {
+-            v2x_pack(DUMP_BUF, V2X_SAMPLES);
+-            uint8_t header[V2X_HEADER];
+-            v2x_header(header, seq, (uint32_t)opt_last_t0, esp_rom_crc32_le(0, (const uint8_t *)DUMP_BUF, V2X_SAMPLES));
+-            if (ring_frame((const char *)header, sizeof(header), DUMP_BUF, V2X_SAMPLES)) queued++;
+-            else full++;
++            unsigned r[V2D_NSUB], top = v2d_select(DUMP_BUF, V2X_SAMPLES, r);
++            bool sel = top >= V2X_K10, wid = sel && v2d_width(r, V2X_K10) >= 4;   /* MAP used 4-10 sub-channels */
++            selected += sel;
++            wide += wid;
++            if (sel || seq % V2X_AUDIT == 0) {
++                v2x_pack(DUMP_BUF, V2X_SAMPLES);
++                uint8_t header[V2X_HEADER];
++                v2x_header(header, seq, (uint32_t)opt_last_t0, esp_rom_crc32_le(0, (const uint8_t *)DUMP_BUF, V2X_SAMPLES));
++                header[16] = top / 10 > 255 ? 255 : top / 10;     /* selector ratio, capped */
++                header[23] = sel | wid << 1;                       /* 1 selected, 2 wide; 0 = audit only */
++                if (ring_frame((const char *)header, sizeof(header), DUMP_BUF, V2X_SAMPLES)) queued++;
++                else full++;
++            } else {
++                skipped++;
++            }
+         } else {
+             full++;
+         }
+@@ -112,8 +139,12 @@
+ 
+     ring_close();
+     burst_serial_drain_stop();
+-    char status[128];
++    gain_mode = mode_saved;
++    gain_code = code_saved;
++    gain_apply();
++    char status[224];
+     snprintf(status, sizeof(status), "END V2XRX captured=%" PRIu32 " queued=%" PRIu32 " full=%" PRIu32
+-             " failed=%" PRIu32 " pending_bytes=%u %s\n", captured, queued, full, failed, ring_used(), reason);
++             " skipped=%" PRIu32 " selected=%" PRIu32 " wide=%" PRIu32 " failed=%" PRIu32 " pending_bytes=%u %s\n",
++             captured, queued, full, skipped, selected, wide, failed, ring_used(), reason);
+     reply(status);
+ }
+--- /dev/null
++++ b/main/families/c5_c6_c61/cv2x_detect.h
+@@ -0,0 +1,107 @@
++/* SPDX-License-Identifier: GPL-3.0-or-later
++ *
++ * C-V2X window selector for 20 MS/s RF-dump words (I = bits 0-9, Q = bits 10-19, signed). Integer only and free of
++ * ESP-IDF dependencies, so the host replay (esp32-capture/espsoup/select-replay.c) runs this file unchanged.
++ *
++ * A transmission fills one 1 ms subframe in some of the 10 sub-channels (US preconfiguration: 10 x 10 PRBs, 18 MHz).
++ * Whole-band energy hides narrow ones (2-sub-channel SPaT and BSMs fill a fifth of the band), so the selector measures
++ * energy per sub-channel: a 64-point FFT every 40 us, then for each sub-channel the strongest 360 us stretch that stays
++ * on (weakest of its three 120 us thirds) against that sub-channel's quietest FFT in the same window. Every 1.6 ms
++ * window holds at least one 71 us gap that all LTE-V2X transmitters leave empty at the end of a subframe, and FFTs
++ * 40 us apart always land one inside it, so that reference is noise; it also absorbs the receiver's DC and spur levels.
++ */
++#pragma once
++#include <stdbool.h>
++#include <stdint.h>
++
++#define V2D_SPU 20             /* samples per us */
++#define V2D_NSUB 10
++#define V2D_SLICE 800          /* samples per slice (40 us) */
++#define V2D_MAXSL 41
++
++static inline int v2d_i(uint32_t w) { return (int)((w & 1023u) ^ 512u) - 512; }
++static inline int v2d_q(uint32_t w) { return (int)(((w >> 10) & 1023u) ^ 512u) - 512; }
++
++static const int16_t v2d_cos[64] = {
++    8192, 8153, 8035, 7839, 7568, 7225, 6811, 6333, 5793, 5197, 4551, 3862, 3135, 2378, 1598, 803,
++    0, -803, -1598, -2378, -3135, -3862, -4551, -5197, -5793, -6333, -6811, -7225, -7568, -7839, -8035, -8153,
++    -8192, -8153, -8035, -7839, -7568, -7225, -6811, -6333, -5793, -5197, -4551, -3862, -3135, -2378, -1598, -803,
++    0, 803, 1598, 2378, 3135, 3862, 4551, 5197, 5793, 6333, 6811, 7225, 7568, 7839, 8035, 8153};
++
++/* 64-point FFT bin energies of w[0..64) (Q13 twiddles, inputs within 11 bits, no overflow in int32), added per
++ * sub-channel. Sub-channel m spans -9 + 1.8 m .. -7.2 + 1.8 m MHz; bins within 150 kHz of a sub-channel edge and the
++ * DC bin are left out. */
++static void v2d_fft_sub(const uint32_t *w, int dci, int dcq, uint64_t sub[V2D_NSUB]) {
++    static int8_t map[64];
++    static bool init;
++    if (!init) {
++        for (int k = 0; k < 64; k++) {
++            int f = 25 * (k < 32 ? k : k - 64);   /* 12.5 kHz units */
++            map[k] = -1;
++            for (int m = 0; m < V2D_NSUB; m++)
++                if (f && f >= -720 + 144 * m + 12 && f <= -576 + 144 * m - 12) map[k] = (int8_t)m;
++        }
++        init = true;
++    }
++    int32_t re[64], im[64];
++    for (int k = 0; k < 64; k++) {
++        int r = ((k & 1) << 5) | ((k & 2) << 3) | ((k & 4) << 1) | ((k & 8) >> 1) | ((k & 16) >> 3) | ((k & 32) >> 5);
++        re[r] = v2d_i(w[k]) - dci;
++        im[r] = v2d_q(w[k]) - dcq;
++    }
++    for (int len = 2; len <= 64; len <<= 1) {
++        int half = len >> 1, step = 64 / len;
++        for (int s = 0; s < 64; s += len)
++            for (int j = 0; j < half; j++) {
++                int c = v2d_cos[j * step], sn = v2d_cos[(j * step + 48) & 63];   /* twiddle e^{-i 2 pi j/len} */
++                int a = s + j, b = a + half;
++                int32_t tr = (re[b] * c + im[b] * sn) >> 13, ti = (im[b] * c - re[b] * sn) >> 13;
++                re[b] = re[a] - tr; im[b] = im[a] - ti;
++                re[a] += tr; im[a] += ti;
++            }
++    }
++    for (int k = 0; k < 64; k++) {
++        if (map[k] < 0) continue;
++        int32_t r = re[k] >> 3, i = im[k] >> 3;
++        sub[map[k]] += (uint64_t)(r * r) + (uint64_t)(i * i);
++    }
++}
++
++/* Per sub-channel: 10 x (strongest sustained 360 us) / (quietest FFT), into ratio10[]. Returns the largest. */
++static unsigned v2d_select(const uint32_t *w, unsigned n, unsigned ratio10[V2D_NSUB]) {
++    static uint32_t e[V2D_MAXSL][V2D_NSUB];
++    unsigned ns = n / V2D_SLICE;
++    if (ns > V2D_MAXSL) ns = V2D_MAXSL;
++    int si = 0, sq = 0, k = 0;
++    for (unsigned j = 0; j < n; j += 16, k++) { si += v2d_i(w[j]); sq += v2d_q(w[j]); }
++    int dci = si / k, dcq = sq / k;
++    for (unsigned t = 0; t < ns; t++) {
++        uint64_t sub[V2D_NSUB] = {0};
++        v2d_fft_sub(w + t * V2D_SLICE, dci, dcq, sub);
++        for (int m = 0; m < V2D_NSUB; m++) e[t][m] = sub[m] > 0xffffffffu ? 0xffffffffu : (uint32_t)sub[m];
++    }
++    unsigned top = 0;
++    for (int m = 0; m < V2D_NSUB; m++) {
++        uint64_t lo = UINT64_MAX, on = 0;
++        for (unsigned t = 0; t < ns; t++) if (e[t][m] < lo) lo = e[t][m];
++        for (unsigned t = 0; t + 9 <= ns; t++) {
++            uint64_t a = (uint64_t)e[t][m] + e[t + 1][m] + e[t + 2][m];
++            uint64_t b = (uint64_t)e[t + 3][m] + e[t + 4][m] + e[t + 5][m];
++            uint64_t c = (uint64_t)e[t + 6][m] + e[t + 7][m] + e[t + 8][m];
++            uint64_t x = a < b ? a : b;
++            if (c < x) x = c;
++            if (x > on) on = x;
++        }
++        uint64_t r = on * 10 / (3 * lo + 3);   /* +3: an all-zero (quantised) quiet slice stays finite */
++        ratio10[m] = r > 100000 ? 100000 : (unsigned)r;
++        if (ratio10[m] > top) top = ratio10[m];
++    }
++    return top;
++}
++
++/* Widest run of adjacent sub-channels at or above k10. */
++static unsigned v2d_width(const unsigned ratio10[V2D_NSUB], unsigned k10) {
++    unsigned best = 0, cur = 0;
++    for (int m = 0; m < V2D_NSUB; m++) { cur = ratio10[m] >= k10 ? cur + 1 : 0; if (cur > best) best = cur; }
++    return best;
++}
