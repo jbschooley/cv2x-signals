@@ -431,10 +431,11 @@ public class IntersectionsActivity extends Activity {
             else held = null;
         }
         if (m == null || ixNear == null) {
-            // live SPaT from an intersection we can't place (no MAP yet): show its phases anyway
-            if (isLive() && lastSpatIx >= 0 && !intersections.containsKey(lastSpatIx)
-                    && System.currentTimeMillis() - lastSpatMs < 30000) {
-                show("Signal " + lastSpatIx + " (no map yet)", Color.rgb(60, 60, 65), null, status);
+            // live SPaT but no approach to place us on (no MAP yet, or parked / off its lanes): show its phases anyway
+            if (isLive() && lastSpatIx >= 0 && System.currentTimeMillis() - lastSpatMs < 30000) {
+                Ix known = intersections.get(lastSpatIx);
+                show(known != null ? known.name + " (not on an approach)" : "Signal " + lastSpatIx + " (no map yet)",
+                        Color.rgb(60, 60, 65), null, status);
                 list.setText(spatOnly(lastSpatIx, status));
                 return;
             }
