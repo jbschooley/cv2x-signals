@@ -6,6 +6,7 @@ import android.hardware.usb.UsbDeviceConnection;
 import android.hardware.usb.UsbEndpoint;
 import android.hardware.usb.UsbInterface;
 import android.hardware.usb.UsbManager;
+import android.util.Log;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -18,6 +19,7 @@ import java.util.List;
  * Same host logic as esp32-capture/capture.py --espsoup.
  */
 final class UsbLink extends Thread {
+    private static final String TAG = "UsbLink";
     static final int VID = 0x303A, PID = 0x1001; // Espressif USB Serial/JTAG
 
     interface Sink {
@@ -52,13 +54,13 @@ final class UsbLink extends Thread {
     @Override
     public void run() {
         UsbDeviceConnection conn = null;
-        UsbInterface data = null;
+        UsbInterface data = null, commIf = null;
         try {
             int comm = -1;
             UsbEndpoint in = null, out = null;
             for (int i = 0; i < device.getInterfaceCount(); i++) {
                 UsbInterface f = device.getInterface(i);
-                if (f.getInterfaceClass() == UsbConstants.USB_CLASS_COMM && comm < 0) comm = f.getId();
+                if (f.getInterfaceClass() == UsbConstants.USB_CLASS_COMM && comm < 0) { comm = f.getId(); commIf = f; }
                 if (f.getInterfaceClass() != UsbConstants.USB_CLASS_CDC_DATA || data != null) continue;
                 for (int e = 0; e < f.getEndpointCount(); e++) {
                     UsbEndpoint ep = f.getEndpoint(e);
@@ -71,15 +73,19 @@ final class UsbLink extends Thread {
             conn = mgr.openDevice(device);
             if (conn == null) { sink.onState("cannot open USB device (permission?)"); return; }
             if (!conn.claimInterface(data, true)) { sink.onState("cannot claim USB interface"); return; }
+            if (commIf != null) Log.i(TAG, "claim comm interface: " + conn.claimInterface(commIf, true));
             if (comm >= 0) {
-                // 115200 8N1 (ignored by USB Serial/JTAG), then DTR and RTS off: their transitions reset the chip
+                // 115200 8N1 (ignored by USB Serial/JTAG), then DTR on and RTS off, as a desktop serial port does
+                // on open. RTS is what resets the chip, so it stays off.
                 byte[] coding = {0x00, (byte) 0xC2, 0x01, 0x00, 0, 0, 8};
-                conn.controlTransfer(0x21, 0x20, 0, comm, coding, coding.length, 1000);
-                conn.controlTransfer(0x21, 0x22, 0, comm, null, 0, 1000);
+                int lc = conn.controlTransfer(0x21, 0x20, 0, comm, coding, coding.length, 1000);
+                int ls = conn.controlTransfer(0x21, 0x22, 0x01, comm, null, 0, 1000);
+                Log.i(TAG, "line coding " + lc + ", line state " + ls + "; in=" + in.getAddress() + " out=" + out.getAddress());
             }
             sink.onState("USB open, waiting for boot");
 
             byte[] buf = new byte[16384];
+            long total = 0;
             Lines lines = new Lines();
             // the board may have just reset: start once it has booted, and again whenever records stop for 5 s
             long nextStart = System.currentTimeMillis() + 3000, stopAt = 0;
@@ -98,6 +104,8 @@ final class UsbLink extends Thread {
                 }
                 int n = conn.bulkTransfer(in, buf, buf.length, 200); // -1 on timeout as well as error
                 if (n <= 0) continue;
+                if (total == 0) Log.i(TAG, "first bytes from the board: " + n);
+                total += n;
                 byte[] chunk = Arrays.copyOf(buf, n);
                 if (sink.onData(chunk) > 0) {
                     if (stopAt == 0) sink.onState("receiving");
@@ -111,11 +119,13 @@ final class UsbLink extends Thread {
                 if (ended && stopAt != 0) break;
             }
             sink.onState(detached ? "detached" : "stopped");
+            Log.i(TAG, "link ended, " + total + " bytes");
         } catch (RuntimeException e) { // a bad device must not take the app down
             sink.onState("USB error: " + e);
         } finally {
             if (conn != null) {
                 if (data != null) conn.releaseInterface(data);
+                if (commIf != null) conn.releaseInterface(commIf);
                 conn.close();
             }
             sink.onEnd();
@@ -124,7 +134,8 @@ final class UsbLink extends Thread {
 
     private static void write(UsbDeviceConnection conn, UsbEndpoint out, String s) {
         byte[] b = s.getBytes(StandardCharsets.US_ASCII);
-        conn.bulkTransfer(out, b, b.length, 1000);
+        int r = conn.bulkTransfer(out, b, b.length, 1000);
+        Log.i(TAG, "sent " + s.trim() + ": " + r);
     }
 
     /** Finds the board's "OK V2XRX..." and "END V2XRX ..." text lines in the byte stream, across reads. */
