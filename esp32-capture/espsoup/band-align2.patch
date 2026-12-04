@@ -1,0 +1,201 @@
+diff --git a/main/families/c5_c6_c61/c5_opt.h b/main/families/c5_c6_c61/c5_opt.h
+index fb0bc84..7ed0bab 100644
+--- a/main/families/c5_c6_c61/c5_opt.h
++++ b/main/families/c5_c6_c61/c5_opt.h
+@@ -32,12 +32,14 @@ static bool opt_command(char *line) {
+     /* Trailing options, any order. Defaults: narrow selected windows trimmed and wide ones whole, MAP priority on,
+      * packing boost 1 (2x the peak-safe level). " NT" sends everything whole, " TR" trims narrow (the default),
+      * " M0" turns MAP priority off, " X0".." X3" set the boost, " A1" turns subframe alignment on, " A2" aligns and
+-     * sends subframes B and B+1 as two records (" A0", the default, off). "V2XRX G60 X0 M0", "V2XRX AGC", ... */
++     * sends subframes B and B+1 as two records (" A0", the default, off), " D1" sends narrow windows as their busy
++     * sub-channels only (" D0", the default, full band). "V2XRX G60 X0 M0", "V2XRX AGC A2 D1", ... */
+     if (!strncmp(line, "V2XRX", 5)) {
+         v2x_notrim = false;
+         v2x_boost = 1;
+         v2x_mapprio = true;
+         v2x_align = 0;
++        v2x_band = false;
+         for (size_t v2x_len = strlen(line); v2x_len >= 8 && line[v2x_len - 3] == ' '; v2x_len = strlen(line)) {
+             const char *t = line + v2x_len - 2;
+             if (!strcmp(t, "TR")) v2x_notrim = false;
+@@ -45,6 +47,7 @@ static bool opt_command(char *line) {
+             else if (t[0] == 'X' && t[1] >= '0' && t[1] <= '3') v2x_boost = t[1] - '0';
+             else if (t[0] == 'M' && (t[1] == '0' || t[1] == '1')) v2x_mapprio = t[1] == '1';
+             else if (t[0] == 'A' && t[1] >= '0' && t[1] <= '2') v2x_align = t[1] - '0';
++            else if (t[0] == 'D' && (t[1] == '0' || t[1] == '1')) v2x_band = t[1] == '1';
+             else break;
+             line[v2x_len - 3] = 0;
+         }
+diff --git a/main/families/c5_c6_c61/cv2x_band.h b/main/families/c5_c6_c61/cv2x_band.h
+new file mode 100644
+index 0000000..d0928ef
+--- /dev/null
++++ b/main/families/c5_c6_c61/cv2x_band.h
+@@ -0,0 +1,90 @@
++/* SPDX-License-Identifier: GPL-3.0-or-later
++ *
++ * Narrow-band records for selected C-V2X windows: shift the busy sub-channels to 0 Hz, low-pass and decimate by 2, 4
++ * or 8 with a 19-tap half-band filter applied once per factor of 2. Integer only and free of ESP-IDF dependencies, so
++ * the host replay (esp32-capture/espsoup/band-replay.c) runs this file unchanged. Needs cv2x_detect.h.
++ *
++ * The half-band passes 0.18 fs and stops 0.32 fs (-51 dB), so after each stage the output keeps +-0.36 of its rate
++ * alias-free: 4 sub-channels (7.2 MHz) at 10 MS/s, 2 at 5 MS/s, 1 at 2.5 MS/s. Sub-channel centres lie on a 0.9 MHz
++ * grid, which is 9/200 of 20 MS/s, so the mixer is a 200-entry table.
++ */
++#pragma once
++
++static const int16_t v2b_cos[200] = {
++    16384, 16376, 16352, 16311, 16255, 16182, 16094, 15989, 15869, 15733, 15582, 15415, 15233, 15036, 14825, 14598, 14357, 14102, 13833, 13551,
++    13255, 12946, 12624, 12290, 11943, 11585, 11216, 10835, 10444, 10042, 9630, 9209, 8779, 8340, 7893, 7438, 6976, 6507, 6031, 5550,
++    5063, 4571, 4075, 3574, 3070, 2563, 2053, 1542, 1029, 515, 0, -515, -1029, -1542, -2053, -2563, -3070, -3574, -4075, -4571,
++    -5063, -5550, -6031, -6507, -6976, -7438, -7893, -8340, -8779, -9209, -9630, -10042, -10444, -10835, -11216, -11585, -11943, -12290, -12624, -12946,
++    -13255, -13551, -13833, -14102, -14357, -14598, -14825, -15036, -15233, -15415, -15582, -15733, -15869, -15989, -16094, -16182, -16255, -16311, -16352, -16376,
++    -16384, -16376, -16352, -16311, -16255, -16182, -16094, -15989, -15869, -15733, -15582, -15415, -15233, -15036, -14825, -14598, -14357, -14102, -13833, -13551,
++    -13255, -12946, -12624, -12290, -11943, -11585, -11216, -10835, -10444, -10042, -9630, -9209, -8779, -8340, -7893, -7438, -6976, -6507, -6031, -5550,
++    -5063, -4571, -4075, -3574, -3070, -2563, -2053, -1542, -1029, -515, 0, 515, 1029, 1542, 2053, 2563, 3070, 3574, 4075, 4571,
++    5063, 5550, 6031, 6507, 6976, 7438, 7893, 8340, 8779, 9209, 9630, 10042, 10444, 10835, 11216, 11585, 11943, 12290, 12624, 12946,
++    13255, 13551, 13833, 14102, 14357, 14598, 14825, 15036, 15233, 15415, 15582, 15733, 15869, 15989, 16094, 16182, 16255, 16311, 16352, 16376};
++
++/* Decimation for the run of sub-channels at or above k10 around sub-channel m (at least min_w wide, centred on the run):
++ * 8, 4 or 2, or 1 when it needs the whole band. *c gets the run centre in 0.9 MHz steps from the window centre. */
++static unsigned v2b_plan(const unsigned r[V2D_NSUB], unsigned m, unsigned k10, unsigned min_w, int *c) {
++    unsigned s = m, e = m;
++    while (s > 0 && r[s - 1] >= k10) s--;
++    while (e + 1 < V2D_NSUB && r[e + 1] >= k10) e++;
++    unsigned w = e - s + 1;
++    if (w < min_w) w = min_w;
++    *c = (int)(s + e + 1) - V2D_NSUB;   /* sub-channel m spans -9 + 1.8 m .. -7.2 + 1.8 m MHz */
++    return w <= 1 ? 8 : w <= 2 ? 4 : w <= 4 ? 2 : 1;
++}
++
++/* One half-band stage on int16 I (low half) / Q (high half) words, in place: n words in, (n + 1) / 2 out. Output j is
++ * centred on input 2j and written after input 2j + 9 was read into the history, so it never overwrites an unread one. */
++static unsigned v2b_half(uint32_t *w, unsigned n) {
++    static const int32_t h[5] = {10242, -2942, 1291, -549, 196};   /* taps at +-1, 3, 5, 7, 9; centre 16384 (Q15) */
++    int32_t hi[32] = {0}, hq[32] = {0};
++    unsigned o = 0;
++    for (unsigned p = 0; p < n + 9; p++) {
++        uint32_t x = p < n ? w[p] : 0;
++        hi[p & 31] = (int16_t)x;
++        hq[p & 31] = (int16_t)(x >> 16);
++        if (p < 9 || (p - 9) & 1) continue;
++        unsigned c = p - 9;
++        int32_t si = hi[c & 31] * 16384, sq = hq[c & 31] * 16384;
++        for (unsigned k = 0; k < 5; k++) {
++            unsigned d = 2 * k + 1;
++            si += (hi[(c - d) & 31] + hi[(c + d) & 31]) * h[k];
++            sq += (hq[(c - d) & 31] + hq[(c + d) & 31]) * h[k];
++        }
++        w[o++] = (uint16_t)(si >> 15) | (uint32_t)(sq >> 15) << 16;
++    }
++    return o;
++}
++
++/* Samples left from n after decimating by d. */
++static unsigned v2b_len(unsigned n, unsigned d) {
++    for (; d > 1; d >>= 1) n = (n + 1) / 2;
++    return n;
++}
++
++/* Raw words w[0, n) (10-bit I/Q) less their DC, shifted by -0.9 c MHz and decimated by d (2, 4 or 8), written back as
++ * 10-bit RF-dump words at w[0, v2b_len(n, d)) so v2x_pack handles them unchanged. */
++static unsigned v2b_apply(uint32_t *w, unsigned n, unsigned d, int c) {
++    int dci = 0, dcq = 0, k = 0;
++    for (unsigned j = 0; j < n; j += 16, k++) { dci += v2d_i(w[j]); dcq += v2d_q(w[j]); }   /* as v2x_pack estimates it */
++    dci /= k;
++    dcq /= k;
++    unsigned p = 0, step = (unsigned)((9 * c % 200 + 200) % 200);
++    for (unsigned j = 0; j < n; j++) {
++        int i = v2d_i(w[j]) - dci, q = v2d_q(w[j]) - dcq;
++        int cs = v2b_cos[p], sn = v2b_cos[(p + 150) % 200];   /* sin(2 pi p/200) = cos(2 pi (p - 50)/200) */
++        int oi = (i * cs + q * sn) >> 12, oq = (q * cs - i * sn) >> 12;   /* x e^{-j theta}, 2 extra bits */
++        w[j] = (uint16_t)oi | (uint32_t)oq << 16;
++        p += step;
++        if (p >= 200) p -= 200;
++    }
++    for (; d > 1; d >>= 1) n = v2b_half(w, n);
++    for (unsigned j = 0; j < n; j++) {
++        int i = (int16_t)w[j] >> 2, q = (int16_t)(w[j] >> 16) >> 2;
++        i = i > 511 ? 511 : i < -512 ? -512 : i;
++        q = q > 511 ? 511 : q < -512 ? -512 : q;
++        w[j] = ((uint32_t)i & 1023u) | ((uint32_t)q & 1023u) << 10;
++    }
++    return n;
++}
+diff --git a/main/families/c5_c6_c61/cv2x_rx.h b/main/families/c5_c6_c61/cv2x_rx.h
+index 29d8e03..52e094f 100644
+--- a/main/families/c5_c6_c61/cv2x_rx.h
++++ b/main/families/c5_c6_c61/cv2x_rx.h
+@@ -76,6 +76,7 @@ static void v2x_header(uint8_t *out, uint32_t seq, uint32_t uptime, unsigned n,
+ }
+ 
+ #include "cv2x_detect.h"
++#include "cv2x_band.h"
+ 
+ /* Selection threshold, x10: some sub-channel holds 360 us of energy 10x its quietest FFT. In a host replay
+  * (esp32-capture/espsoup/select-replay.c) of the 2026-12-03 ungated drive windows it passed 18.5% of windows and kept
+@@ -88,6 +89,9 @@ static void v2x_header(uint8_t *out, uint32_t seq, uint32_t uptime, unsigned n,
+ #define V2X_RING 57344u
+ 
+ static bool v2x_notrim;   /* "V2XRX ... NT": send selected windows whole, for an on-air A/B of trimming */
++/* "V2XRX ... D1": narrow selected windows go out as their busy sub-channels only (cv2x_band.h), at 5 or 10 MS/s with
++ * the centre offset in the header; a replay of 2026-12-03 windows kept 91-94% of SPaT at a quarter of the bytes. */
++static bool v2x_band;
+ /* Subframe alignment ("V2XRX ... A1"; off by default until a bench run shows its cost in captures/s): once the grid
+  * tracker has locked onto the onsets of strong bursts, each capture starts V2X_LEAD us before a subframe boundary, so the
+  * 1.6 ms window holds that whole subframe. Free-running windows cut the PSSCH subframe in 251 of 407 v2 windows with an
+@@ -126,10 +130,10 @@ static void v2x_run(bool agc, unsigned gain) {
+     rx_ready = false;
+     prepare_rx();
+     char ok[128];
+-    if (agc) snprintf(ok, sizeof(ok), "OK V2XRX gain=agc trim=%d boost=%u mapprio=%d align=%u lock=%d ring=%u heap=%u\n", !v2x_notrim, v2x_boost, v2x_mapprio,
+-                      v2x_align, v2x_locked(), ring, (unsigned)heap_caps_get_free_size(MALLOC_CAP_8BIT));
+-    else snprintf(ok, sizeof(ok), "OK V2XRX gain=%u trim=%d boost=%u mapprio=%d align=%u lock=%d ring=%u heap=%u\n", gain_code, !v2x_notrim, v2x_boost,
+-                  v2x_mapprio, v2x_align, v2x_locked(), ring, (unsigned)heap_caps_get_free_size(MALLOC_CAP_8BIT));
++    if (agc) snprintf(ok, sizeof(ok), "OK V2XRX gain=agc trim=%d boost=%u mapprio=%d band=%d align=%u lock=%d ring=%u heap=%u\n", !v2x_notrim, v2x_boost, v2x_mapprio,
++                      v2x_band, v2x_align, v2x_locked(), ring, (unsigned)heap_caps_get_free_size(MALLOC_CAP_8BIT));
++    else snprintf(ok, sizeof(ok), "OK V2XRX gain=%u trim=%d boost=%u mapprio=%d band=%d align=%u lock=%d ring=%u heap=%u\n", gain_code, !v2x_notrim, v2x_boost,
++                  v2x_mapprio, v2x_band, v2x_align, v2x_locked(), ring, (unsigned)heap_caps_get_free_size(MALLOC_CAP_8BIT));
+     reply(ok);
+ 
+     static uint32_t seq;
+@@ -181,18 +185,33 @@ static void v2x_run(bool agc, unsigned gain) {
+                  * selected window still fits after it, so audits never hold back a selected window. */
+                 /* Wide windows (likely MAP) go whole: on air at the Target intersection, trimming everything gave 0 MAP vs 6 untrimmed. */
+                 unsigned start = 0, n = sel && !wid && !v2x_notrim ? v2d_trim(m, nwin, &start) : nwin;
+-                unsigned need = V2X_HEADER + n + (audit ? V2X_HEADER + V2D_KEEP : 0);
++                int c = 0;
++                unsigned d = sel && !wid && v2x_band ? v2b_plan(r, m, V2X_K10, 2, &c) : 1, sent = v2b_len(n, d);
++                unsigned need = V2X_HEADER + sent + (audit ? V2X_HEADER + V2D_KEEP : 0);
+                 if (sel && !wid && v2x_mapprio) need += V2X_HEADER + V2X_SAMPLES;
+                 if (ring_used() + need <= st_ring_size) {
+-                    v2x_pack(w, nwin);   /* nwin bytes from w: part 0's ends at word 5,500, before part 1's samples */
+-                    const uint8_t *payload = (const uint8_t *)w + start;
++                    /* Band (D1): filtered and packed in place from word start; its output ends by sample start + n/d
++                     * (< 11,650 in part 0), before part 1's samples. Otherwise nwin bytes from w: part 0's end at word
++                     * 5,500, before part 1's samples. Only queued windows pay for the filter. */
++                    const uint8_t *payload = d > 1 ? (const uint8_t *)(w + start) : (const uint8_t *)w + start;
++                    if (d > 1) {
++                        v2b_apply(w + start, n, d, c);
++                        v2x_pack(w + start, sent);
++                    } else {
++                        v2x_pack(w, nwin);
++                    }
+                     uint8_t header[V2X_HEADER];
+-                    v2x_header(header, seq, (uint32_t)opt_last_t0 + (off + start) / V2D_SPU, n, off + start,
+-                               esp_rom_crc32_le(0, payload, n));
++                    v2x_header(header, seq, (uint32_t)opt_last_t0 + (off + start) / V2D_SPU, sent, off + start,
++                               esp_rom_crc32_le(0, payload, sent));
+                     v2x_put_le(header + 34, ncap, 2);
++                    if (d > 1) {
++                        header[22] = d;
++                        v2x_put_le(header + 24, hw_rates[V2X_DIVIDER] / d, 4);
++                        v2x_put_le(header + 28, (uint32_t)(-c * 900000), 4);   /* the dump's spectrum is mirrored */
++                    }
+                     header[16] = top / 10 > 255 ? 255 : top / 10;     /* selector ratio, capped */
+                     header[23] = sel | wid << 1 | alg << 2;            /* 1 selected, 2 wide, 4 aligned; 0 = audit only */
+-                    if (ring_frame((const char *)header, sizeof(header), payload, n)) queued++;
++                    if (ring_frame((const char *)header, sizeof(header), payload, sent)) queued++;
+                     else { full++; lost += sel; }
+                 } else {
+                     full++;
