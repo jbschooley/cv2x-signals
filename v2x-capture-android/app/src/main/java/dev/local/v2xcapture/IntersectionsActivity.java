@@ -66,7 +66,8 @@ public class IntersectionsActivity extends Activity {
     private TextView title, list;
     private LinearLayout movementBar;
     private String barKey = "";
-    private Button playButton, speedButton, simButton, dataButton;
+    private Button playButton, speedButton, simButton, dataButton, nearbyButton;
+    private boolean nearby; // testing: also show live phases when not on an approach (parked, off its lanes)
     // "phone" = decoded on this phone as we drive, "drive_" = our earlier drive, "" = UDOT sample
     private String dataPrefix = "phone";
     private volatile long liveMessages, liveLastMs;
@@ -98,6 +99,12 @@ public class IntersectionsActivity extends Activity {
         playButton = button(bar, v -> { playing = !playing; updateButtons(); });
         speedButton = button(bar, v -> { speed = speed == 1 ? 4 : speed == 4 ? 16 : 1; updateButtons(); });
         simButton = button(bar, v -> setSim(!sim));
+        nearby = getPreferences(MODE_PRIVATE).getBoolean("nearby", false);
+        nearbyButton = button(bar, v -> {
+            nearby = !nearby;
+            getPreferences(MODE_PRIVATE).edit().putBoolean("nearby", nearby).apply();
+            updateButtons();
+        });
         dataButton = button(bar, v -> {
             dataPrefix = dataPrefix.equals("phone") ? "drive_" : dataPrefix.equals("drive_") ? "" : "phone";
             loadDataset();
@@ -217,6 +224,7 @@ public class IntersectionsActivity extends Activity {
         playButton.setText(playing ? "Pause" : "Play");
         speedButton.setText(speed + "×");
         simButton.setText(sim ? "Sim on" : "Sim off");
+        nearbyButton.setText(nearby ? "Nearby on" : "Nearby off");
         dataButton.setText(isLive() ? "Phone" : dataPrefix.isEmpty() ? "UDOT" : "My drive");
     }
 
@@ -432,8 +440,8 @@ public class IntersectionsActivity extends Activity {
         }
         if (m == null || ixNear == null) {
             // live SPaT but no approach to place us on (no MAP yet, or parked / off its lanes): show its phases anyway
-            if (isLive() && lastSpatIx >= 0 && System.currentTimeMillis() - lastSpatMs < 30000) {
-                Ix known = intersections.get(lastSpatIx);
+            Ix known = lastSpatIx >= 0 ? intersections.get(lastSpatIx) : null;
+            if (isLive() && lastSpatIx >= 0 && System.currentTimeMillis() - lastSpatMs < 30000 && (known == null || nearby)) {
                 show(known != null ? known.name + " (not on an approach)" : "Signal " + lastSpatIx + " (no map yet)",
                         Color.rgb(60, 60, 65), null, status);
                 list.setText(spatOnly(lastSpatIx, status));
