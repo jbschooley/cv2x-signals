@@ -304,9 +304,10 @@ impl Subframe {
             fft(&mut buf, n, &t.fft_tw[&n]);
             self.ffts += 1;
             // the half-subcarrier shift restarts at each symbol's CP end (36.211 5.6) but was applied
-            // as one continuous mix: undo the resulting per-symbol phase
+            // as one continuous mix: undo the resulting per-symbol phase. A capture centred off the channel
+            // (foff != 0) also carries its integer offset continuously: k + 1 bins more than a centred one (k = -1)
             let s = 1.0 / libm::sqrt(n as f64);
-            let ph = PI * a as f64 / n as f64;
+            let ph = PI * ((a * (1 + 2 * (self.k + 1))).rem_euclid(2 * n as isize)) as f64 / n as f64;
             let (cr, ci) = ((libm::cos(ph) * s) as F, (libm::sin(ph) * s) as F);
             let mut g = vec![0 as F; 2 * n];
             for k in 0..n {

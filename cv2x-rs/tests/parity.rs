@@ -19,18 +19,20 @@ fn phy_matches_python_on_fixture_captures() {
         .lines().map(|l| l.split(',').map(String::from).collect()).collect();
     assert_eq!(recs.len(), exp.len());
     let mut d = Decoder::new();
-    let (mut want, mut same) = (0, 0);
+    let (mut want, mut same, mut extra) = (0, 0, 0);
     for (r, e) in recs.iter().zip(&exp) {
         assert_eq!(r.seq.to_string(), e[0]);
         let got = d.decode_tb(&r.iq, r.sample_rate, r.foff_hz);
         if e[2] == "-" {
-            assert!(got.is_none(), "seq {} decoded but the Python didn't", r.seq);
+            // the Python lacks the off-centre per-symbol phase fix (phy.rs prepare), so it misses some of those
+            assert!(got.is_none() || r.foff_hz != 0, "seq {} decoded but the Python didn't", r.seq);
+            extra += got.is_some() as usize;
         } else {
             want += 1;
             if got.as_deref() == Some(&hex(&e[2])[..]) { same += 1; } else { eprintln!("seq {}: differs", r.seq); }
         }
     }
-    eprintln!("phy parity: {same}/{want} expected TBs identical");
+    eprintln!("phy parity: {same}/{want} expected TBs identical, {extra} more off-centre");
     assert_eq!(same, want);
 }
 

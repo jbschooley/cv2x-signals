@@ -106,6 +106,7 @@ and `phonetest-20261203-211912/` (gitignored).
 |---|---|---|---|---|
 | Java | 2,047 | 1,690 | 102 | ~29 ms (Mac, 1 thread) |
 | Rust f32 (blind search) | 2,051 | 1,692 | 104 | 13.4 ms mean, 36 ms p99 (Mac) |
+| Rust f32, off-centre phase fix (2026-12-03) | **2,993** | **2,469** | **122** | same |
 | Rust fixed-point, known timing | 2,044 | 1,687 | 104 | 0.6 ms (Mac); ~95 ms on ESP32-C5 |
 
 - 33 intersections sent SPaT; only 17 delivered a MAP all evening.
