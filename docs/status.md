@@ -34,8 +34,32 @@ Recordings are in `esp32-capture/captures/` (gitignored). Decoded with `cv2x-rs`
   medians were 0.6 dB (external) and 2.4 dB (internal), with maxima of 16.0 and 13.4 dB. The
   external board had a higher noise block (10.4 vs. 8.2, uncalibrated 4-bit units). At this site
   the internal-antenna board is at least as good as the external one.
-- Both boards are on stock 2.2.7 now. While a phone holds a board's BLE link, 2.2.7 sends to BLE
-  rather than USB, so USB recording needs that link free (`ble=idle` in the boot log).
+- While a phone holds a board's BLE link, 2.2.7 sends to BLE rather than USB, so USB recording
+  needs that link free (`ble=idle` in the boot log).
+
+## Field test, firmware v2 (2026-12-03, 20:23 onward)
+
+Internal board on ESPsoup v2 (`cv2x.patch` + `select.patch` + `usb.patch`), external board on stock
+2.2.7, both on the laptop over USB, run by `esp32-capture/fieldtest.py` (aligned segments, v2 rotating
+V2XRX modes). Recordings: `esp32-capture/captures/fieldtest-20261203-*` (gitignored).
+
+- **First intersection, one 45 s segment at gain 60:** v2 delivered 923 windows, 118 with SCI,
+  107 TBs (91% of SCI windows), **100 SPaT and 7 MAP**. Stock delivered 58 windows, 14 with SCI,
+  10 TBs, 8 SPaT and 2 MAP. v2's END line read `selected=933 wide=225 lost=45 failed=0`.
+- **12-minute run, mostly driving plus a site with no audible C-V2X:**
+  - v2 at G60 (180 s): 139 SCI, 107 TB, 100 SPaT, 7 MAP.
+  - v2 at AGC (180 s): 22 SCI, 8 TB, 7 SPaT, 1 MAP.
+  - v2 at G50 (180 s): 1 SCI, 0 TB.
+  - v2 at G40 (180 s): 0 SCI.
+  - Stock (720 s): 18 SCI, 14 TB, 12 SPaT, 2 MAP.
+
+  The modes were not compared fairly, because only one strong segment landed on G60. G40 and G50
+  selected far fewer windows, none wide, at every site, so they look too low.
+- **Target intersection (run 3, 30 s segments), first two segments:**
+  - v2 at G60: 28 SPaT and 1 MAP, 55% of SCI windows giving a TB. Stock in the same 30 s: 7 SPaT, 2 MAP.
+  - v2 at AGC: 29 SPaT and 1 MAP, 45%. Stock in the same 30 s: 11 SPaT, 0 MAP.
+- v2 decodes about 4–12× stock's SPaT at strong sites. Its MAP count is comparable to stock's, not
+  multiplied. Its TB-per-SCI-window ratio (45–91%) is below stock's (71–100%) at some sites.
 
 ## What works
 
