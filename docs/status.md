@@ -61,6 +61,32 @@ V2XRX modes). Recordings: `esp32-capture/captures/fieldtest-20261203-*` (gitigno
 - v2 decodes about 4–12× stock's SPaT at strong sites. Its MAP count is comparable to stock's, not
   multiplied. Its TB-per-SCI-window ratio (45–91%) is below stock's (71–100%) at some sites.
 
+## Field tests, 2026-12-03 late (Target intersection, UDOT 6301)
+
+Internal board, `fieldtest.py`, 25–30 s segments. Recordings: `esp32-capture/captures/fieldtest-20261203-2*`
+and `phonetest-20261203-211912/` (gitignored).
+
+- **Packing boost + MAP priority (`mapprio.patch`), 120 s:** 72% of SCI windows gave a TB, 110 SPaT and 13 MAP.
+  Without MAP priority: 192 SPaT and 9 MAP. Stock 2.2.7 over 360 s: 32 SPaT and 0 MAP.
+- **Phone over USB OTG (`UsbLink`, DTR on):** the phone decoded MAP 6301 off the air and saved it. One 98 s
+  recording held 12 MAP and 103 SPaT. The board lost about half its selected windows to a full USB ring on
+  the phone and on the Mac alike (MAP-priority build), so the USB link (~400 KB/s, ~16 windows/s) is the limit.
+  Queued Android USB reads didn't change that.
+- **SPaT cadence on the phone:** 0.65/s, median gap 0.9 s, 28% of gaps over 2 s, max 9.5 s. 6301's greens
+  are actuated: minEnd is now and maxEnd is ~18 s out, so yellow onset can't be predicted. UDOT sends no
+  likelyTime or confidence (0 of 1,243 states). Yellow → red is firm, ~4.1 s.
+- **Green timing by intersection, from all recordings:** firm (yellow predictable) at 6406, 6427, 6454, 6456 and
+  6625, and nearly all of 6408. Mixed at 6619, 6407, 6512 and 6155. Mostly actuated at 6213, 6628, 6624, 6511,
+  6515, 6317, 6395 and 6301. Yellows seen are mostly 3–4 s.
+- **MAP decoder fix:** node-LatLon points were skipped, so 6301's westbound through lanes had one point
+  and weren't drawn. Fixed in Rust and the Java fallback.
+- **Subframe alignment (`align.patch`, ` A1`, off by default):**
+  - First build: 52% TB/SCI. Aligned windows also queued the next subframe's opening bursts (0 TBs from
+    82 SCIs), and a sign bug started some captures ~33 µs early.
+  - Fixed build, 75 s: A1 90% TB/SCI (two segments 100%), 87 SPaT, 4 MAP. A0: 73%, 80 SPaT, 10 MAP.
+  - Each aligned window holds one subframe against ~1.6 for free-running, so the rare MAP suffers.
+  - Next: aligned two-subframe windows.
+
 ## What works
 
 - **Reception:** V2X2MAP ESP32-C5 receivers (firmware 2.2.7, C-V2X mode, 5915 MHz / channel 183)
