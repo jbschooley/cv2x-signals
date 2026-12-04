@@ -66,11 +66,14 @@ def record(port, out, espsoup=False):
             s = serial.Serial()
             s.port, s.baudrate, s.timeout, s.dtr, s.rts = port, 115200, 0.5, False, False
             s.open()
-            if espsoup:
-                s.write(b"V2XRX\n")
             print(f"{datetime.now():%H:%M:%S} connected to {port}")
             stop_at = None
+            # opening the port resets the board: send V2XRX once it has booted, and again until records flow
+            next_start = time.monotonic() + 3 if espsoup else None
             while stop_at is None or time.monotonic() < stop_at:
+                if next_start is not None and time.monotonic() >= next_start:
+                    s.write(b"V2XRX\n")
+                    next_start = time.monotonic() + 5
                 try:
                     chunk = s.read((s.in_waiting or 1) if espsoup else 65536)
                 except KeyboardInterrupt:
@@ -88,7 +91,8 @@ def record(port, out, espsoup=False):
                     now = datetime.now(timezone.utc).isoformat(timespec="milliseconds")
                     idx.writerow([now, seq, f"{ts/1e6:.6f}", mhz, fs, n, base + off])
                     count += 1
-                    gap = "" if last_seq is None or seq == last_seq + 1 else f"  (gap: last seq {last_seq})"
+                    next_start = None  # capture mode is running
+                    gap ="" if last_seq is None or seq == last_seq + 1 else f"  (gap: last seq {last_seq})"
                     print(f"{now[11:23]} #{count} seq={seq} {mhz}MHz n={n}{gap}")
                     last_seq, end = seq, off + HDR + n
                 idx_f.flush()
