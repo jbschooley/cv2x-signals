@@ -3,8 +3,6 @@
     <uses-permission android:name="android.permission.BLUETOOTH_SCAN" android:usesPermissionFlags="neverForLocation" />
     <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
     <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
-    <!-- live mode: socket to the laptop decoder over adb reverse (localhost) -->
-    <uses-permission android:name="android.permission.INTERNET" />
     <uses-feature android:name="android.hardware.bluetooth_le" android:required="true" />
     <!-- ESPsoup receiver on USB-C (USB OTG host mode) -->
     <uses-feature android:name="android.hardware.usb.host" android:required="false" />

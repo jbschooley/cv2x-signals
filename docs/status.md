@@ -71,10 +71,11 @@ Recordings are in `esp32-capture/captures/` (gitignored). Decoded with `cv2x-rs`
 
 ## How to run
 
-- **Live from the laptop:** phone plugged in; in the app Start recording → Drive view → Data = Live;
-  on the Mac `cd cv2x-decoder && python -u live.py` (uses adb reverse tcp:9123).
-- **Live on the phone:** Start recording → Drive view → Data = Phone. Close V2X2MAP first (each
-  receiver serves one connection).
+- **Live on the phone (default):** Start recording → Drive view (Data = Phone). Receivers: an
+  ESPsoup-firmware board on USB-C (OTG, "USB receiver" ticked) and/or V2X2MAP boards over BLE.
+  Close V2X2MAP first (each receiver serves one connection). The Drive view no longer has the
+  laptop source; `cv2x-decoder/live.py` remains for desk use only.
+- **Parked A/B test from the laptop:** `python3 esp32-capture/fieldtest.py --proto <port> --stock <port>`.
 - **Audit all recordings:** `cd cv2x-rs && cargo run --release --example audit -- ../drive-captures`
   (Java: `AUDIT_DIR=... ./gradlew testDebugUnitTest --tests '*AuditTest'`).
 - **Build the Android native library:**

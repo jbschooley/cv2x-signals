@@ -67,14 +67,11 @@ public class IntersectionsActivity extends Activity {
     private LinearLayout movementBar;
     private String barKey = "";
     private Button playButton, speedButton, simButton, dataButton;
-    // "live" = decoded on the laptop as we drive, "phone" = decoded on this phone, "drive_" = our earlier drive, "" = UDOT sample
-    private String dataPrefix = "live";
-    static final int LIVE_PORT = 9123;     // laptop: adb reverse tcp:9123 tcp:9123, then cv2x-decoder/live.py
-    private volatile boolean liveConnected;
+    // "phone" = decoded on this phone as we drive, "drive_" = our earlier drive, "" = UDOT sample
+    private String dataPrefix = "phone";
     private volatile long liveMessages, liveLastMs;
     private int lastSpatIx = -1;   // intersection of the latest live SPaT
     private long lastSpatMs;
-    private Thread liveThread;
     private SpatReplay replay;
     private long clockMs;
     private boolean playing = true;
@@ -102,7 +99,7 @@ public class IntersectionsActivity extends Activity {
         speedButton = button(bar, v -> { speed = speed == 1 ? 4 : speed == 4 ? 16 : 1; updateButtons(); });
         simButton = button(bar, v -> setSim(!sim));
         dataButton = button(bar, v -> {
-            dataPrefix = dataPrefix.equals("live") ? "phone" : dataPrefix.equals("phone") ? "drive_" : dataPrefix.equals("drive_") ? "" : "live";
+            dataPrefix = dataPrefix.equals("phone") ? "drive_" : dataPrefix.equals("drive_") ? "" : "phone";
             loadDataset();
             updateButtons();
         });
@@ -158,8 +155,7 @@ public class IntersectionsActivity extends Activity {
             } catch (IOException | JSONException ignored) { }
             buildSimRoute();
             simStartClock = System.currentTimeMillis();
-            if (isLaptop()) startLive();
-            else LiveDecoder.start(this, savedMapFile(), o -> ui.post(() -> applyLive(o)));
+            LiveDecoder.start(this, savedMapFile(), o -> ui.post(() -> applyLive(o)));
             return true;
         }
         try {
@@ -183,46 +179,15 @@ public class IntersectionsActivity extends Activity {
         return btn;
     }
 
-    /** Live data, from the laptop or decoded on this phone. */
-    private boolean isLive() { return dataPrefix.equals("live") || dataPrefix.equals("phone"); }
-
-    private boolean isLaptop() { return dataPrefix.equals("live"); }
+    /** Live data, decoded on this phone. */
+    private boolean isLive() { return dataPrefix.equals("phone"); }
 
     private java.io.File savedMapFile() { return new java.io.File(getFilesDir(), "maps_cache.json"); }
 
     private String liveStatus() {
-        if (!isLaptop()) {
-            String age = liveLastMs == 0 ? "none yet" : ((System.currentTimeMillis() - liveLastMs) / 1000) + " s ago";
-            return String.format(Locale.US, "  PHONE · %d msgs, last %s · decoded %d/%d captures, %d skipped",
-                    liveMessages, age, LiveDecoder.decoded.get(), LiveDecoder.captures.get(), LiveDecoder.dropped.get());
-        }
-        if (!liveConnected) return "  LIVE · waiting for laptop";
         String age = liveLastMs == 0 ? "none yet" : ((System.currentTimeMillis() - liveLastMs) / 1000) + " s ago";
-        return "  LIVE · " + liveMessages + " msgs, last " + age;
-    }
-
-    /** Reads decoded MAP/SPaT lines from the laptop (over adb reverse) until we leave live mode. */
-    private void startLive() {
-        if (liveThread != null && liveThread.isAlive()) return;
-        liveThread = new Thread(() -> {
-            while (isLaptop() && !isDestroyed()) {
-                try (java.net.Socket sock = new java.net.Socket("127.0.0.1", LIVE_PORT);
-                     java.io.BufferedReader in = new java.io.BufferedReader(
-                             new java.io.InputStreamReader(sock.getInputStream(), StandardCharsets.UTF_8))) {
-                    liveConnected = true;
-                    for (String line; isLaptop() && (line = in.readLine()) != null; ) {
-                        JSONObject o = new JSONObject(line);
-                        ui.post(() -> applyLive(o));
-                    }
-                } catch (IOException | JSONException e) {
-                    // laptop not there yet, or the cable was unplugged: retry
-                }
-                liveConnected = false;
-                try { Thread.sleep(2000); } catch (InterruptedException e) { return; }
-            }
-        }, "live");
-        liveThread.setDaemon(true);
-        liveThread.start();
+        return String.format(Locale.US, "  PHONE · %d msgs, last %s · decoded %d/%d captures, %d skipped",
+                liveMessages, age, LiveDecoder.decoded.get(), LiveDecoder.captures.get(), LiveDecoder.dropped.get());
     }
 
     private void applyLive(JSONObject o) {
@@ -252,7 +217,7 @@ public class IntersectionsActivity extends Activity {
         playButton.setText(playing ? "Pause" : "Play");
         speedButton.setText(speed + "×");
         simButton.setText(sim ? "Sim on" : "Sim off");
-        dataButton.setText(isLaptop() ? "Live" : isLive() ? "Phone" : dataPrefix.isEmpty() ? "UDOT" : "My drive");
+        dataButton.setText(isLive() ? "Phone" : dataPrefix.isEmpty() ? "UDOT" : "My drive");
     }
 
     // ── position ─────────────────────────────────────────────────────────
