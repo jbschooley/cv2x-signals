@@ -191,3 +191,21 @@ Runs of 10, 12 and 15 slices kept 98, 98 and 87% of decoded MAPs, and 16, 10 and
 ## Only a STOP line ends a run (`stopline.patch`)
 
 `stopline.patch` applies after `wide.patch`. During `V2XRX` the firmware used `burst_serial_stop_requested()`, which takes any received byte as a stop. A start command the app re-sent while the board was already streaming therefore switched it off, which fits the app often sitting at "sent V2XRX" on 2026-12-04. The run now reads whole lines (`burst_serial_poll_run_line`) and ends only on `STOP`; other lines are ignored. On the bench: `V2XRX D1`, then `V2XRX D1` and `V2XRX` 4 s apart mid-run, then `STOP`: one `OK`, data throughout (0.79, 0.82, 0.95 MB per 4 s), one `END` after `STOP`, `failed=0`. The build is in `toolchain/v2x-fw227/espsoup-build-wide/` (app SHA-256 `a97eabe355b1bd2092ec022fd3915cc27e54ae2b4ce9223f24d5ba87688481c5`), flashed on the internal board 2026-12-04.
+
+## Gap-free capture (`cont.patch`, command `V2XC`)
+
+`cont.patch` applies after `stopline.patch` and adds `cv2x_cont.h` and the `V2XC [G<n>] [D1|D2] [K<nn>]` command. It uses ESPsoup's PARLIO ring, which takes every sample at 40 MS/s, 4+4 bits (`parlio_cap.h`), instead of snapshots. On this board and host the snapshot loop (`V2XRX`) listens ~22–28% of the time, and with its ring full it sends 408 KB/s, while ESPsoup's continuous `STREAM16 500000` sends 832 KB/s.
+
+- **Detection:** every 25.6 µs slice gets a whole-band energy figure from every 4th sample through a table. The noise floor is the quietest slice in the last ~2 ms, because every subframe ends in a 71 µs gap that all LTE-V2X transmitters leave empty. A burst above `K`/10 × floor (default 3×) with at least 512 µs busy inside its window is sent as one ITSQ record covering 1.1 ms from 60 µs before its onset. A burst still on at the window's end is taken as the next subframe, 1 ms on.
+- **Payload:** PARLIO bytes put I in the low nibble and Q in the high one. That is the ITSQ layout with I and Q swapped, i.e. the conjugate spectrum turned by 90°, and the decoder tries both orientations. ` D2` (default) averages sample pairs to 20 MS/s (22,000 samples). The window is copied raw into the unused rest of bank 1 and averaged into the USB ring 2,048 input bytes per block, because averaging it at once (~365k cycles) took longer than the ring holds (1.43 ms) and overran it on every window. ` D1` sends 40 MS/s (44,000 samples).
+- **Status:** `OK V2XC gain lsb dec k10 ring heap`; once a second `HB V2XC bursts queued lost overruns`; `END V2XC blocks overruns late lost_bytes bursts windows queued lost rejected cut cpb qcyc qmax`.
+- **Whole-band energy favours strong transmitters,** i.e. roadside units near the intersection. Weak narrow ones can stay under the threshold, where `V2XRX`'s per-sub-channel selector would pick them up.
+
+Bench (no C-V2X in range, internal board, 2026-12-04):
+- Default threshold: 49,312 blocks in ~10 s (= 40 MB/s), 0 overruns, 0 lost bytes, 0 bursts, 15,049 cycles per 8,192-byte block (~31% of the CPU).
+- ` K11`, so noise triggers windows: ` D2` sent 380 windows in 10 s, 838 KB/s, 0 overruns, ~21,700 cycles/block; ` D1` sent 190 at 837 KB/s, 0 overruns.
+- The recorded ` D2` stream parsed as 380 records of 22,000 samples at 20 MS/s, with sequence numbers and timestamps in order.
+- Alternating `V2XRX D1` and `V2XC` every 6 s, three times each, started and stopped cleanly (END within 0.22 s) with stable heap.
+- With ` K11`, 113–155 windows per run were dropped as `cut` (start already overwritten) when windows ran back to back.
+
+Offline, the decoder decoded 1,547 of 1,554 recorded 20 MS/s windows after upsampling them to 40 MS/s, 4-bit. **Not verified:** decoding of real `V2XC` records, which needs an intersection; the threshold on air; and whole-band detection of weaker roadside units. The build is in `toolchain/v2x-fw227/espsoup-build-cont/` (app SHA-256 `c862564c60dc6b31ea82158acf741c1bf27b21c20d150b2043d25eef745cc232`), flashed on the internal board 2026-12-04.

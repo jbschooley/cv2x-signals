@@ -1,0 +1,250 @@
+diff --git a/main/families/c5_c6_c61/c5_opt.h b/main/families/c5_c6_c61/c5_opt.h
+index f31b394..348175d 100644
+--- a/main/families/c5_c6_c61/c5_opt.h
++++ b/main/families/c5_c6_c61/c5_opt.h
+@@ -24,6 +24,7 @@
+ #include "dc_cal.h"
+ #include "parlio_cap.h"
+ #include "cv2x_rx.h"
++#include "cv2x_cont.h"
+ 
+ static bool opt_command(char *line) {
+     dm_release_unless_vector(line);
+@@ -54,6 +55,19 @@ static bool opt_command(char *line) {
+             line[v2x_len - 3] = 0;
+         }
+     }
++    /* "V2XC [G<n>] [D1|D2] [K<nn>]": gap-free capture (cv2x_cont.h); gain, 40 or 20 MS/s out, busy threshold x10. */
++    if (!strncmp(line, "V2XC", 4) && (line[4] == 0 || line[4] == ' ')) {
++        unsigned g = V2X_GAIN; v2c_dec = 2; v2c_k10 = 30;
++        for (char *t = strtok(line + 4, " "); t; t = strtok(NULL, " ")) {
++            if (t[0] == 'G') g = (unsigned)atoi(t + 1);
++            else if (!strcmp(t, "D1")) v2c_dec = 1;
++            else if (!strcmp(t, "D2")) v2c_dec = 2;
++            else if (t[0] == 'K' && atoi(t + 1) > 10) v2c_k10 = (unsigned)atoi(t + 1);
++            else { reply("ERR command\n"); return true; }
++        }
++        v2c_run(g);
++        return true;
++    }
+     if (!strcmp(line, "V2XRX")) { v2x_run(false, V2X_GAIN); return true; }
+     if (!strcmp(line, "V2XRX AGC")) { v2x_run(true, 0); return true; }
+     if (sscanf(line, "V2XRX G%u %c", &v2x_gain, &v2x_extra) == 1) { v2x_run(false, v2x_gain); return true; }
+diff --git a/main/families/c5_c6_c61/cv2x_cont.h b/main/families/c5_c6_c61/cv2x_cont.h
+new file mode 100644
+index 0000000..e8657f5
+--- /dev/null
++++ b/main/families/c5_c6_c61/cv2x_cont.h
+@@ -0,0 +1,212 @@
++/* SPDX-License-Identifier: GPL-3.0-or-later
++ * Copyright (C) 2026 ESPsoup contributors / Peter Holzhauser
++ *
++ * V2XC: gap-free C-V2X capture on the PARLIO ring (parlio_cap.h: 40 MS/s, 4+4 bit, every sample).  The snapshot loop
++ * (V2XRX) captures ~22-28% of the time and its USB output tops out near 400 KB/s, against 832 KB/s for the continuous
++ * STREAM on the same board and host (2026-12-04).  Here every 25.6 us slice of the ring gets a whole-band energy
++ * figure (every 4th sample through a table); a burst of 0.5 ms or more above 3x the noise floor is sent as one ITSQ
++ * record covering 1.1 ms from 60 us before its onset, i.e. one sidelink subframe.  A burst that goes on past the window
++ * is taken as the next subframe, 1 ms later.  The floor is the quietest slice in the last ~2 ms: every subframe ends in
++ * a 71 us gap that all LTE-V2X transmitters leave empty, so that slice is noise.
++ *
++ * Record payload: PARLIO bytes as they are (I low nibble, Q high nibble), which is the ITSQ layout with I and Q swapped,
++ * i.e. the conjugate spectrum turned by 90 degrees; the decoder tries both orientations and a constant phase does not
++ * matter.  " D2" (default) halves the rate to 20 MS/s by averaging sample pairs; " D1" sends 40 MS/s.  Receive only.
++ *
++ * Whole-band energy favours strong transmitters: roadside units near the intersection, the messages the drive view
++ * needs.  Weak narrow transmissions (distant vehicles) can stay under the threshold; the V2XRX selector looks per
++ * sub-channel for those.
++ */
++#pragma once
++
++#define V2C_SLICE 1024u                 /* bytes = samples per energy slice: 25.6 us at 40 MS/s */
++#define V2C_SLICES (PE_BLK / V2C_SLICE) /* 8 per 8192-byte block */
++#define V2C_PRE 2400u                   /* 60 us before the onset slice */
++#define V2C_WIN 44000u                  /* 1.1 ms */
++#define V2C_SUBFRAME 40000u             /* 1 ms */
++#define V2C_MINRUN 20u                  /* 512 us of busy slices inside a window */
++#define V2C_FLOOR_BLOCKS 10u            /* ~2 ms of block minima */
++
++static uint8_t v2c_pow[256];            /* I^2 + Q^2 of one PARLIO byte (signed nibbles) */
++static unsigned v2c_k10 = 30;           /* busy: slice energy > k10/10 x floor */
++static unsigned v2c_dec = 2;            /* " D1" / " D2" */
++static uint64_t v2c_qcyc; static uint32_t v2c_qmax; /* cycles in v2c_queue (the copy out of the ring) */
++
++static void v2c_tables(void) {
++    for (unsigned b = 0; b < 256; b++) {
++        int i = (int)(b & 15) - ((b & 8) ? 16 : 0), q = (int)(b >> 4) - ((b & 128) ? 16 : 0);
++        v2c_pow[b] = (uint8_t)(i * i + q * q);
++    }
++}
++
++/* " D2": a finished window is copied raw (fast) out of the ring into the unused rest of bank 1 and averaged into the
++ * USB ring a slice at a time between blocks.  Averaging all of it at once took ~365k cycles, longer than the ring holds
++ * (1.43 ms), and overran it on every window; spread out it costs ~6% of the CPU at the USB's ~38 windows/s. */
++#define V2C_STAGE (PC_BANK1 + PE_RING)   /* 73,728 bytes free after the ring (parlio_cap.h: "the rest of bank 1 stays untouched") */
++#define V2C_DRAIN 2048u                  /* input bytes averaged per block: ~17k cycles, next to ~15k for the energy */
++static unsigned v2c_stage_pos, v2c_stage_n;   /* input bytes done / total; n = 0: the stage is free */
++
++/* Queue header + n payload bytes from absolute ring position p (40 MS/s bytes): D1 as they are, D2 staged. */
++static bool v2c_queue(const pe_t *e, const uint8_t *h, uint64_t p, unsigned n) {
++    unsigned out = v2c_dec == 2 ? n / 2 : n;
++    if ((v2c_dec == 2 && v2c_stage_n) || ring_used() + V2X_HEADER + out > st_ring_size) return false;
++    unsigned off = (unsigned)(p % PE_RING), k = n > PE_RING - off ? PE_RING - off : n;
++    if (v2c_dec == 1) {
++        ring_put(h, V2X_HEADER);
++        ring_put(e->ring + off, k);
++        if (n > k) ring_put(e->ring, n - k);
++    } else {
++        memcpy(V2C_STAGE, e->ring + off, k);
++        if (n > k) memcpy(V2C_STAGE + k, e->ring, n - k);
++        ring_put(h, V2X_HEADER);   /* room for the whole record was checked; nothing else is queued until it is done */
++        v2c_stage_pos = 0;
++        v2c_stage_n = n;
++    }
++    ring_pump();
++    return true;
++}
++
++/* Average up to max_in staged input bytes into the USB ring.  Both pairs of a word at once: ^ 0x88888888 turns each
++ * signed nibble into nibble + 8; the low (I) and high (Q) nibbles of neighbouring bytes add up in one byte, >> 1 gives
++ * floor(sum / 2) + 8, ^ 8 takes the 8 back off (checked against the plain formula for all byte pairs). */
++static void v2c_drain(unsigned max_in) {
++    if (!v2c_stage_n) return;
++    uint8_t buf[256];
++    unsigned end = v2c_stage_pos + max_in < v2c_stage_n ? v2c_stage_pos + max_in : v2c_stage_n;
++    const uint32_t *r = (const uint32_t *)V2C_STAGE;
++    while (v2c_stage_pos < end) {
++        unsigned m = (end - v2c_stage_pos) / 2 > sizeof(buf) ? sizeof(buf) : (end - v2c_stage_pos) / 2;
++        for (unsigned j = 0; j < m; j += 2) {
++            uint32_t w = r[(v2c_stage_pos >> 2) + j / 2] ^ 0x88888888u;
++            uint32_t L = w & 0x0F0F0F0Fu, H = (w >> 4) & 0x0F0F0F0Fu;
++            uint32_t o = ((((L + (L >> 8)) >> 1) & 0x000F000Fu) | ((((H + (H >> 8)) >> 1) & 0x000F000Fu) << 4)) ^ 0x00880088u;
++            buf[j] = (uint8_t)o;
++            buf[j + 1] = (uint8_t)(o >> 16);
++        }
++        ring_put(buf, m);
++        v2c_stage_pos += 2 * m;
++    }
++    if (v2c_stage_pos >= v2c_stage_n) v2c_stage_n = 0;
++    ring_pump();
++}
++
++static void v2c_run(unsigned gain) {
++    v2c_tables();
++    if (!ring_open_sz(V2X_RING) && !ring_open_sz(32768)) { reply("ERR v2c_memory\n"); return; }
++    burst_gain_mode_t mode_saved = gain_mode;
++    unsigned code_saved = gain_code;
++    gain_mode = GAIN_MANUAL;
++    gain_code = gain;
++    frequency_mhz = V2X_MHZ;
++    c5_khz_offset = 0;
++    c5_tune_method = 4;
++    rx_ready = false;
++    prepare_rx();
++    if (!pc_use_bank1()) v2c_dec = 1;   /* D2 stages in bank 1 */
++    v2c_stage_n = 0;
++    static pe_t pe;
++    if (pe_start(&pe)) {
++        ring_close();
++        gain_mode = mode_saved; gain_code = code_saved; gain_apply();
++        reply("ERR v2c_parlio\n");
++        return;
++    }
++    char msg[256];
++    snprintf(msg, sizeof(msg), "OK V2XC gain=%u lsb=%u dec=%u k10=%u ring=%u heap=%u\n", gain_code, pe.lsb, v2c_dec, v2c_k10,
++             st_ring_size, (unsigned)heap_caps_get_free_size(MALLOC_CAP_8BIT));
++    reply(msg);
++
++    static uint32_t seq;
++    v2c_qcyc = 0; v2c_qmax = 0;
++    uint32_t bursts = 0, windows = 0, queued = 0, lost = 0, rejected = 0, cut = 0;
++    uint32_t bmin[V2C_FLOOR_BLOCKS]; unsigned nb = 0;
++    for (unsigned k = 0; k < V2C_FLOOR_BLOCKS; k++) bmin[k] = UINT32_MAX;
++    bool open = false, busy_last = false;   /* a window is pending */
++    uint64_t win = 0; unsigned busy = 0;
++    uint64_t cyc = 0;
++    const char *why = "stop";
++    int64_t last_progress = esp_timer_get_time(), next_hb = last_progress + 1000000; unsigned last_tail = 0;
++    for (;;) {
++        uint32_t gap; int64_t t16;
++        const uint8_t *x = pe_next(&pe, &gap, &t16);
++        if (!x) { why = "capture_error"; break; }
++        uint32_t c0 = esp_cpu_get_cycle_count();
++        uint64_t base = pe.cons64 - PE_BLK;          /* absolute position of x[0] */
++        if (gap && open) { open = false; cut++; }    /* the ring overran: the pending window has a hole */
++        uint32_t e8[V2C_SLICES], m = UINT32_MAX;
++        for (unsigned s = 0; s < V2C_SLICES; s++) {
++            const uint8_t *p = x + s * V2C_SLICE;
++            uint32_t sum = 0;
++            for (unsigned j = 0; j < V2C_SLICE; j += 4) sum += v2c_pow[p[j]];
++            e8[s] = sum;
++            if (sum < m) m = sum;
++        }
++        pe_done(&pe);
++        bmin[nb++ % V2C_FLOOR_BLOCKS] = m;
++        uint32_t floor = UINT32_MAX;
++        for (unsigned k = 0; k < V2C_FLOOR_BLOCKS; k++) if (bmin[k] < floor) floor = bmin[k];
++        uint64_t thr = (uint64_t)floor * v2c_k10 / 10 + 16;
++        for (unsigned s = 0; s < V2C_SLICES; s++) {
++            uint64_t pos = base + s * V2C_SLICE;
++            bool b = e8[s] > thr;
++            if (!open && b && !busy_last) {          /* onset */
++                bursts++;
++                open = true; busy = 0;
++                win = pos > V2C_PRE ? pos - V2C_PRE : 0;
++            }
++            if (open && b && pos >= win + V2C_PRE) busy++;
++            busy_last = b;
++            if (open && pos + V2C_SLICE >= win + V2C_WIN) {   /* window complete */
++                if (busy >= V2C_MINRUN) {
++                    windows++;
++                    uint8_t h[V2X_HEADER];
++                    unsigned n = V2C_WIN;
++                    int64_t t_us = pc_rx.t_first + ((int64_t)win - (int64_t)pc_rx.prod_first) / 40;
++                    v2x_header(h, seq++, (uint32_t)t_us, v2c_dec == 2 ? n / 2 : n, 0, 0);
++                    v2x_put_le(h + 24, 40000000u / v2c_dec, 4);
++                    v2x_put_le(h + 34, v2c_dec == 2 ? n / 2 : n, 2);
++                    h[16] = (uint8_t)(busy > 255 ? 255 : busy);
++                    h[22] = 1;
++                    h[23] = 1;
++                    if (pc_rx.prod - (uint32_t)win > PE_RING) cut++;   /* already overwritten: don't send */
++                    else {
++                        uint32_t q0 = esp_cpu_get_cycle_count();
++                        bool ok = v2c_queue(&pe, h, win, n);
++                        uint32_t dq = esp_cpu_get_cycle_count() - q0;
++                        if (ok) { queued++; v2c_qcyc += dq; if (dq > v2c_qmax) v2c_qmax = dq; }
++                        else lost++;
++                    }
++                } else {
++                    rejected++;
++                }
++                if (b) { win += V2C_SUBFRAME; busy = 0; }   /* still on: the next subframe */
++                else open = false;
++            }
++        }
++        v2c_drain(V2C_DRAIN);
++        /* Once a second a status line, so a host sees the board is running even with nothing on the air (the app
++         * restarts a receiver after 5 s of silence).  Not between a staged record's header and its payload. */
++        if (esp_timer_get_time() >= next_hb && !v2c_stage_n) {
++            next_hb += 1000000;
++            int l = snprintf(msg, sizeof(msg), "HB V2XC bursts=%" PRIu32 " queued=%" PRIu32 " lost=%" PRIu32 " overruns=%" PRIu32 "\n",
++                             bursts, queued, lost, pe.overruns);
++            ring_frame(msg, (unsigned)l, NULL, 0);
++        }
++        ring_pump();
++        cyc += esp_cpu_get_cycle_count() - c0;
++        if (v2x_stop_line()) break;
++        if (st_tail != last_tail || !ring_used()) { last_tail = st_tail; last_progress = esp_timer_get_time(); }
++        if (esp_timer_get_time() - last_progress > 2000000) { why = "stalled"; break; }
++    }
++    pe_stop(&pe);
++    ring_close();
++    burst_serial_drain_stop();
++    gain_mode = mode_saved;
++    gain_code = code_saved;
++    gain_apply();
++    snprintf(msg, sizeof(msg), "END V2XC blocks=%" PRIu32 " overruns=%" PRIu32 " late=%" PRIu32 " lost_bytes=%" PRIu64
++             " bursts=%" PRIu32 " windows=%" PRIu32 " queued=%" PRIu32 " lost=%" PRIu32 " rejected=%" PRIu32 " cut=%" PRIu32
++             " cpb=%" PRIu32 " qcyc=%" PRIu32 " qmax=%" PRIu32 " %s\n", pe.blocks, pe.overruns, pe.late, pe.lost, bursts, windows, queued, lost, rejected, cut,
++             pe.blocks ? (uint32_t)(cyc / pe.blocks) : 0, queued ? (uint32_t)(v2c_qcyc / queued) : 0, v2c_qmax, why);
++    reply(msg);
++}
