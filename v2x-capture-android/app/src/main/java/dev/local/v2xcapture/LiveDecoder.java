@@ -104,7 +104,7 @@ final class LiveDecoder {
 
     /** The shared Rust decoder: null when nothing decoded or on error. */
     private static List<JSONObject> decodeRust(ItsqParser.Record rec, int year) {
-        String json = RustDecoder.decode(rec.iq, (int) rec.sampleRate, rec.foffHz, year);
+        String json = RustDecoder.decode(rec.iq, (int) rec.sampleRate, rec.foffHz, year, rec.uptimeUs);
         if (json == null) return null;
         decoded.incrementAndGet();
         try {

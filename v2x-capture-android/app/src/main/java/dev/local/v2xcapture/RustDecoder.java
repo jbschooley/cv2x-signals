@@ -19,7 +19,8 @@ final class RustDecoder {
 
     /**
      * One capture's samples -> null when no transport block decodes, else a JSON array (empty when the
-     * block isn't SPaT/MAP) of {"map":...} / {"spat":...} objects in the app's format.
+     * block isn't SPaT/MAP) of {"map":...} / {"spat":...} objects in the app's format. uptimeUs: the record's
+     * capture time (ITSQ header), so a transmission that fails alone can be combined with its retransmission.
      */
-    static native String decode(byte[] iq, int sampleRate, int foffHz, int year);
+    static native String decode(byte[] iq, int sampleRate, int foffHz, int year, long uptimeUs);
 }
