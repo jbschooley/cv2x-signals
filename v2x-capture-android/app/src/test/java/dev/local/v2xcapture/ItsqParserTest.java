@@ -84,4 +84,14 @@ public class ItsqParserTest {
             assertEquals(List.of("OK V2XRX gain=60", "END V2XRX captured=40 queued=3 full=37 failed=0 pending_bytes=0 stop"), text);
         }
     }
+
+    /** The gap-free command's status lines are picked up too, split across reads. */
+    @Test
+    public void findsV2xcStatusLines() {
+        UsbLink.Lines lines = new UsbLink.Lines();
+        List<String> text = new ArrayList<>();
+        text.addAll(lines.feed("junk OK V2XC gain=60 lsb=2 de".getBytes()));
+        text.addAll(lines.feed("c=2 k10=30\nITSQ...END V2XC blocks=9 windows=1 stop\n".getBytes()));
+        assertEquals(List.of("OK V2XC gain=60 lsb=2 dec=2 k10=30", "END V2XC blocks=9 windows=1 stop"), text);
+    }
 }

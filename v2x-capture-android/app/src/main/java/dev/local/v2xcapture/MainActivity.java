@@ -225,7 +225,7 @@ public class MainActivity extends Activity {
         useUsb.setText("USB receiver (ESPsoup ESP32-C5 on USB-C)");
         useUsb.setChecked(true);
         rotateModes = new CheckBox(this);
-        rotateModes.setText("Test: alternate capture modes every 30 s (D1 old wide test, D1 either)");
+        rotateModes.setText("Test: alternate capture modes every 30 s (V2XRX D1, gap-free V2XC)");
         rotateModes.setChecked(getPreferences(MODE_PRIVATE).getBoolean("rotateModes", false));
         rotateModes.setOnCheckedChangeListener((box, on) -> getPreferences(MODE_PRIVATE).edit().putBoolean("rotateModes", on).apply());
         Button intersections = new Button(this);

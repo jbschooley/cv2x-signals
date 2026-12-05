@@ -36,11 +36,12 @@ final class UsbLink extends Thread {
     private final Sink sink;
     private volatile boolean stopRequested, detached;
 
-    /** Capture options appended to "V2XRX"; with more than one, the link rotates through them every ROTATE_MS. */
+    /** Capture options appended to "V2XRX", or whole commands starting "V2X"; with more than one, the link rotates
+     * through them every ROTATE_MS. */
     private final String[] modes;
     static final long ROTATE_MS = 30_000;
-    /** Test rotation for drives: D1 with the old wide test, and D1 with the default (either) wide test. */
-    static final String[] TEST_MODES = {"D1 W0", "D1"}; // old wide (MAP) test vs either test (default), firmware wide.patch
+    /** Test rotation for drives: the snapshot capture (V2XRX D1) against the gap-free one (V2XC, cv2x_cont.h). */
+    static final String[] TEST_MODES = {"V2XRX D1", "V2XC"};
 
     UsbLink(UsbManager mgr, UsbDevice device, Sink sink, String[] modes) {
         super("usb-receiver");
@@ -52,7 +53,7 @@ final class UsbLink extends Thread {
 
     private String startCommand(int mode) {
         String m = modes[mode % modes.length];
-        return m.isEmpty() ? "V2XRX\n" : "V2XRX " + m + "\n";
+        return m.isEmpty() ? "V2XRX\n" : m.startsWith("V2X") ? m + "\n" : "V2XRX " + m + "\n";
     }
 
     static boolean isReceiver(UsbDevice d) { return d != null && d.getVendorId() == VID && d.getProductId() == PID; }
@@ -199,9 +200,9 @@ final class UsbLink extends Thread {
         Log.i(TAG, "sent " + s.trim() + ": " + r);
     }
 
-    /** Finds the board's "OK V2XRX..." and "END V2XRX ..." text lines in the byte stream, across reads. */
+    /** Finds the board's "OK V2X..." and "END V2X ..." text lines (V2XRX, V2XC) in the byte stream, across reads. */
     static final class Lines {
-        private static final byte[][] PREFIXES = {"OK V2XRX".getBytes(StandardCharsets.US_ASCII), "END V2XRX".getBytes(StandardCharsets.US_ASCII)};
+        private static final byte[][] PREFIXES = {"OK V2X".getBytes(StandardCharsets.US_ASCII), "END V2X".getBytes(StandardCharsets.US_ASCII)};
         private static final int MAX_LINE = 256;
         private byte[] tail = new byte[0];
 
