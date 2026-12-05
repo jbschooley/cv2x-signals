@@ -13,6 +13,7 @@ import java.util.Map;
 final class DriveLogic {
     static final double LOOKAHEAD_M = 300;      // how far before the stop bar an approach counts
     static final double MAX_HEADING_DIFF = 35;  // degrees between travel direction and the lane
+    static final double STOP_BAR_SLACK_M = 10;  // a fix this far past the stop bar still counts (GPS error at the line)
     static final double LANE_LEVEL_ACCURACY_M = 2.0;
 
     /** An ingress lane: points[0] is the stop bar end, the rest go upstream. lat/lon pairs. */
@@ -89,9 +90,10 @@ final class DriveLogic {
             double sl = dist(s0, s1);
             if (sl == 0) continue;
             double t = ((p[0] - s0[0]) * (s1[0] - s0[0]) + (p[1] - s0[1]) * (s1[1] - s0[1])) / (sl * sl);
-            if (t < 0 || t > 1) { run += sl; continue; } // only count fixes alongside the approach
+            double tMin = i == 1 ? -STOP_BAR_SLACK_M / sl : 0;
+            if (t < tMin || t > 1) { run += sl; continue; } // only count fixes alongside the approach
             double d = Math.abs((p[0] - s0[0]) * (s1[1] - s0[1]) - (p[1] - s0[1]) * (s1[0] - s0[0])) / sl;
-            if (d < bestD) { bestD = d; along = run + t * sl; }
+            if (d < bestD) { bestD = d; along = Math.max(0, run + t * sl); }
             run += sl;
         }
         return bestD == Double.MAX_VALUE ? null : new double[]{bestD, along};

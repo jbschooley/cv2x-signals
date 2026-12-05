@@ -83,6 +83,7 @@ public class IntersectionsActivity extends Activity {
     private DriveLogic.Match held; // last approach matched, kept while driving through the intersection
     private double heldBearing;    // travel direction on that approach: the diagram stays oriented to it
     private double posLat = Double.NaN, posLon, posHeading, posAccuracy, posSpeed;
+    private double[] headFrom; // where we were when the heading was last set while stopped
     private final List<double[]> simRoute = new ArrayList<>();
     private long simStartClock;
 
@@ -263,16 +264,17 @@ public class IntersectionsActivity extends Activity {
 
     private final LocationListener gps = loc -> {
         if (sim) return;
-        double[] prev = Double.isNaN(posLat) ? null : new double[]{posLat, posLon};
         posLat = loc.getLatitude();
         posLon = loc.getLongitude();
         posAccuracy = loc.hasAccuracy() ? loc.getAccuracy() : 50;
         posSpeed = loc.hasSpeed() ? loc.getSpeed() : 0;
         if (loc.hasBearing() && posSpeed > 1) posHeading = loc.getBearing();
-        else if (prev != null) { // stopped or no bearing: keep the last heading unless clearly moved
-            double[] d = DriveLogic.enu(prev[0], prev[1], posLat, posLon);
-            if (Math.hypot(d[0], d[1]) > 3) posHeading = DriveLogic.bearing(new double[]{0, 0}, d);
+        else if (headFrom == null) headFrom = new double[]{posLat, posLon};
+        else { // stopped or no bearing: keep the last heading unless clearly moved (beyond GPS wander at a light)
+            double[] d = DriveLogic.enu(headFrom[0], headFrom[1], posLat, posLon);
+            if (Math.hypot(d[0], d[1]) > Math.max(15, 2 * posAccuracy)) { posHeading = DriveLogic.bearing(new double[]{0, 0}, d); headFrom = null; }
         }
+        if (loc.hasBearing() && posSpeed > 1) headFrom = null;
     };
 
     /** A route through every intersection centre (south to north), offset into the right-hand lanes. */
@@ -452,10 +454,13 @@ public class IntersectionsActivity extends Activity {
         boolean inside = false;
         if (m != null) { held = m; heldBearing = posHeading; }
         else if (held != null) {
-            // past the stop bar: keep showing it until we've left the intersection's footprint
+            // past the stop bar: keep showing it until we've left the intersection's footprint; stopped (queued at
+            // the light, where GPS wanders off the lane) keep it while within the approach's reach
             Ix h = intersections.get(held.intersection);
             double[] en = DriveLogic.enu(h.lat, h.lon, posLat, posLon);
-            if (Math.hypot(en[0], en[1]) <= h.radiusM + 10) { m = held; ixNear = h; inside = true; }
+            double r = Math.hypot(en[0], en[1]);
+            if (r <= h.radiusM + 10) { m = held; ixNear = h; inside = true; }
+            else if (posSpeed < 2 && r <= h.radiusM + DriveLogic.LOOKAHEAD_M) { m = held; ixNear = h; }
             else held = null;
         }
         boolean offApproach = false;

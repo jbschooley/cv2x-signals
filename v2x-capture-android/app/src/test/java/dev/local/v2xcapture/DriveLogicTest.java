@@ -53,6 +53,15 @@ public class DriveLogicTest {
     }
 
     @Test
+    public void gpsAFewMetresPastTheStopBarStillMatches() {
+        // waiting at the line, GPS puts us 6 m into the intersection
+        DriveLogic.Match m = DriveLogic.match(lanes(), LAT + 6 * M, LON, 0, 5.0, 3.66);
+        assertNotNull(m);
+        assertEquals(5, m.approach);
+        assertEquals(0, m.toStopBarM, 0.01);
+    }
+
+    @Test
     public void ignoresWrongDirectionPastTheStopBarAndFarAway() {
         assertNull(DriveLogic.match(lanes(), LAT - 50 * M, LON, 180, 1.0, 3.66)); // driving away
         assertNull(DriveLogic.match(lanes(), LAT + 20 * M, LON, 0, 1.0, 3.66));   // already through
