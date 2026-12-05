@@ -14,7 +14,9 @@ import java.util.List;
  * the bottom of the screen. Ingress lanes are coloured by their signal state.
  */
 final class ApproachView extends View {
-    static final double RADIUS_M = 40; // half the view's shorter side covers this many metres
+    static final double RADIUS_M = 40; // at least this many metres from the centre fit in the view
+    static final double STOP_BAR_MARGIN_M = 12; // room beyond the farthest stop bar for its arrows
+    static final double MAX_RADIUS_M = 120; // zoom-out limit: lanes stay ~15 px wide (6210's stop bars reach 171 m)
     static final float CENTER_Y = 0.42f; // intersection a bit above centre: more of the approach shows
 
     /** A lane to draw. points: lat/lon pairs, points[0] at the intersection. */
@@ -90,7 +92,15 @@ final class ApproachView extends View {
             c.drawText(message, getWidth() / 2f, getHeight() / 2f, text);
             return;
         }
-        float scale = (float) (Math.min(getWidth(), getHeight()) / 2.0 / RADIUS_M);
+        // zoom out until every stop bar fits: large Utah intersections, long or skewed legs, reach past 40 m
+        double r = RADIUS_M;
+        for (DrawLane l : lanes) {
+            if (l.points.length == 0) continue;
+            double[] en = DriveLogic.enu(refLat, refLon, l.points[0][0], l.points[0][1]);
+            r = Math.max(r, Math.hypot(en[0], en[1]) + STOP_BAR_MARGIN_M);
+        }
+        r = Math.min(r, MAX_RADIUS_M);
+        float scale = (float) (Math.min(getWidth() / 2.0, getHeight() * CENTER_Y) / r);
         float laneW = (float) (laneWidthM * scale * 0.9);
         // egress first, then other ingress, then the driver's lanes on top
         for (int pass = 0; pass < 3; pass++) {
