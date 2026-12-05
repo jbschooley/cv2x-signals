@@ -451,14 +451,31 @@ fn equalize(sf: &Subframe, kch0: isize, count: usize, dmrs: &[Vec<F>; 4], delta:
             h[2 * k + 1] += (hi[2 * k] * s + hi[2 * k + 1] * c) / nh;
         }
     }
-    let mut hs = vec![0 as F; 2 * count]; // 5-tap moving average, edges padded
+    let hw: isize = 4;
+    let mut hs = vec![0 as F; 2 * count]; // 9-tap moving average, edges padded
     for k in 0..count {
-        for j in -2isize..=2 {
+        for j in -hw..=hw {
             let q = (k as isize + j).clamp(0, count as isize - 1) as usize;
-            hs[2 * k] += h[2 * q] / 5.0;
-            hs[2 * k + 1] += h[2 * q + 1] / 5.0;
+            hs[2 * k] += h[2 * q] / (2 * hw + 1) as F;
+            hs[2 * k + 1] += h[2 * q + 1] / (2 * hw + 1) as F;
         }
     }
+    // MMSE instead of ZF: noise variance per subcarrier from the DMRS residual around the smoothed
+    // response, then the usual unbiasing so the constellation keeps unit scale
+    let mut nv = 0f64;
+    {
+        for &i in &have {
+            let hi = hs_by[i].as_ref()?;
+            let (c, s) = (libm::cos(-w * DMRS_SYMS[i] as f64) as F, libm::sin(-w * DMRS_SYMS[i] as f64) as F);
+            for k in 0..count {
+                let (r, im) = (hi[2 * k] * c - hi[2 * k + 1] * s - hs[2 * k], hi[2 * k] * s + hi[2 * k + 1] * c - hs[2 * k + 1]);
+                nv += (r * r + im * im) as f64;
+            }
+        }
+        nv /= (have.len() * count) as f64;
+    }
+    let nv = nv as F;
+    let bias = (0..count).map(|k| { let p = hs[2 * k] * hs[2 * k] + hs[2 * k + 1] * hs[2 * k + 1]; p / (p + nv) }).sum::<F>() / count as F;
     let mut out = Vec::with_capacity(DATA_SYMS.len());
     for &l in &DATA_SYMS {
         let y = match sf.sub(l, kch0, count, delta) {
@@ -472,7 +489,7 @@ fn equalize(sf: &Subframe, kch0: isize, count: usize, dmrs: &[Vec<F>; 4], delta:
         let mut z = vec![0 as F; 2 * count];
         for k in 0..count {
             let (hr, hi) = (hs[2 * k] * c - hs[2 * k + 1] * s, hs[2 * k] * s + hs[2 * k + 1] * c);
-            let den = hr * hr + hi * hi + 1e-30;
+            let den = (hr * hr + hi * hi + nv) * bias + 1e-30;
             z[2 * k] = (y[2 * k] * hr + y[2 * k + 1] * hi) / den;
             z[2 * k + 1] = (y[2 * k + 1] * hr - y[2 * k] * hi) / den;
         }
