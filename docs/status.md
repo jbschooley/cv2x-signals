@@ -87,6 +87,19 @@ and `phonetest-20261203-211912/` (gitignored).
   - Each aligned window holds one subframe against ~1.6 for free-running, so the rare MAP suffers.
   - Next: aligned two-subframe windows.
 
+## Afternoon drive, 2026-12-04 (phone, wide.patch, D1 W0 vs D1 W1)
+
+64 min, 1.5 GB, 128 segments. Recording: `esp32-capture/captures/phone-pulls/20261204-143400/` (gitignored).
+
+- SPaT: 17–18 per 30 s segment (morning drive: 3–4), helped by D1 no longer using 5 MS/s windows. MAPs saved on the
+  phone: 21 (was 9), including 7830 and the 3500 South corridor.
+- Old wide test 75 MAP / 1,086 SPaT, `v2d_wide` 54 MAP / 1,167 SPaT (near chance, but no MAP gain). Default is now
+  either test (` W2`), not yet on air.
+- SPaT but still no MAP: 7003, 7002, 7608, 7539, 7311, 4506, 4030, 4510, 7111. The board captures ~22% of the time
+  (~135 windows/s x 1.6 ms) and sends ~22 windows/s.
+- 18 BSMs (PSID 0x20; buses and a snowplow were passed) and 14 RLC segments in the same 2-sub-channel MCS 5 format,
+  probably vehicles too. The decoder drops both.
+
 ## Highway drive, 2026-12-04 (phone, combined build, modes rotated every 30 s)
 
 Internal board on the phone, `UsbLink.TEST_MODES` (default, D1, A2 D1), 63 min, 59,574 records. Recording:
