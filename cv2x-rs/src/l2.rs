@@ -532,10 +532,19 @@ fn intersection(b: &mut Bits) -> R<Intersection> {
     let lane_width_cm = if o[1] { b.cons(0, 32767)? as u32 } else { 366 };
     if o[2] { speed_limits(b)?; }
     let mut lanes = Vec::new();
+    let mut computed = Vec::new();
     for _ in 0..b.count(1, 255)? {
-        if let Some(l) = generic_lane(b, lat0, lon0)? {
-            lanes.push(l);
+        match generic_lane(b, lat0, lon0)? {
+            Some((l, None)) => lanes.push(l),
+            Some((l, Some(c))) => computed.push((l, c)),
+            None => {}
         }
+    }
+    // computed lanes: the reference lane's nodes shifted (and rotated) as a whole
+    for (mut l, c) in computed {
+        let Some(r) = lanes.iter().find(|r| r.id == c.reference) else { continue };
+        l.points = shifted(&r.points, lat0, lon0, &c);
+        lanes.push(l);
     }
     if o[3] {
         for _ in 0..b.count(1, 32)? {
@@ -557,8 +566,31 @@ fn speed_limits(b: &mut Bits) -> R<()> {
     Ok(())
 }
 
-/// One lane in the app's format, or None if it isn't a vehicle lane with XY nodes.
-fn generic_lane(b: &mut Bits, lat0: f64, lon0: f64) -> R<Option<Lane>> {
+/// A lane given as another lane's nodes moved by (dx, dy) cm and rotated by rot (0.0125 degree units).
+struct Computed {
+    reference: u32,
+    dx_cm: i64,
+    dy_cm: i64,
+    rot: Option<u32>,
+}
+
+/// `pts` moved as computed-lane `c` says: rotated about the reference lane's first node, then offset. shortcut: rotation
+/// taken as clockwise (J2735 wording not checked; no received MAP uses it yet), verify if one does.
+fn shifted(pts: &[(f64, f64)], lat0: f64, lon0: f64, c: &Computed) -> Vec<(f64, f64)> {
+    let k = 111_320.0 * libm::cos(lat0.to_radians());
+    let Some(&(la0, lo0)) = pts.first() else { return Vec::new() };
+    let (s, co) = c.rot.map(|r| libm::sincos(-(r as f64 * 0.0125).to_radians())).unwrap_or((0.0, 1.0));
+    pts.iter().map(|&(la, lo)| {
+        let (x, y) = ((lo - lo0) * k, (la - la0) * 111_320.0); // metres from the first node
+        let (xr, yr) = (x * co - y * s, x * s + y * co);
+        let (x, y) = ((lo0 - lon0) * k + xr + c.dx_cm as f64 / 100.0, (la0 - lat0) * 111_320.0 + yr + c.dy_cm as f64 / 100.0);
+        (lat0 + y / 111_320.0, lon0 + x / k)
+    }).collect()
+}
+
+/// One vehicle lane in the app's format, with its computed-lane recipe if its nodes come from another lane; None if
+/// it isn't a vehicle lane.
+fn generic_lane(b: &mut Bits, lat0: f64, lon0: f64) -> R<Option<(Lane, Option<Computed>)>> {
     let ext = b.flag()?;
     // name, ingressApproach, egressApproach, maneuvers, connectsTo, overlays, regional
     let o = b.opts::<7>()?;
@@ -590,6 +622,7 @@ fn generic_lane(b: &mut Bits, lat0: f64, lon0: f64) -> R<Option<Lane>> {
     if o[3] { b.bits(12)?; } // maneuvers
     let mut pts = Vec::new();
     let mut xy_nodes = false;
+    let mut comp = None;
     if b.flag()? {
         b.small()?;
         b.skip_open()?;
@@ -621,7 +654,7 @@ fn generic_lane(b: &mut Bits, lat0: f64, lon0: f64) -> R<Option<Lane>> {
             if next { b.skip_additions()?; }
         }
     } else {
-        computed_lane(b)?;
+        comp = Some(computed_lane(b)?);
     }
     let mut conn = Vec::new();
     let mut groups: Vec<u32> = Vec::new();
@@ -648,11 +681,11 @@ fn generic_lane(b: &mut Bits, lat0: f64, lon0: f64) -> R<Option<Lane>> {
     if o[5] { let k = b.count(1, 5)?; b.skip(8 * k)?; } // overlays
     if o[6] { b.regional_list()?; }
     if ext { b.skip_additions()?; }
-    if lane_type != Some(0) || !xy_nodes {
+    if lane_type != Some(0) || !(xy_nodes || comp.is_some()) {
         return Ok(None); // the drive view only draws vehicle lanes
     }
     let approach = if ingress_ap != 0 { Some(ingress_ap) } else if egress_ap != 0 { Some(egress_ap) } else { None };
-    Ok(Some(Lane { id: lane_id, ingress: dir_use & 2 != 0, egress: dir_use & 1 != 0, approach, groups, conn, points: pts }))
+    Ok(Some((Lane { id: lane_id, ingress: dir_use & 2 != 0, egress: dir_use & 1 != 0, approach, groups, conn, points: pts }, comp)))
 }
 
 fn node_attributes(b: &mut Bits) -> R<()> {
@@ -684,20 +717,22 @@ fn node_attributes(b: &mut Bits) -> R<()> {
     Ok(())
 }
 
-fn computed_lane(b: &mut Bits) -> R<()> {
+/// ComputedLane: referenceLaneId, offsetXaxis, offsetYaxis (small -2047..2047 or large -32767..32767 cm), rotateXY.
+/// scaleXaxis/scaleYaxis are read and ignored (shortcut: unscaled, upgrade if a MAP uses them).
+fn computed_lane(b: &mut Bits) -> R<Computed> {
     let ext = b.flag()?;
     let o = b.opts::<4>()?; // rotateXY, scaleXaxis, scaleYaxis, regional
-    b.bits(8)?;
-    for _ in 0..2 {
-        let w = if b.bit()? == 0 { 12 } else { 16 };
-        b.bits(w)?;
+    let reference = b.bits(8)? as u32;
+    let mut off = [0i64; 2];
+    for v in off.iter_mut() {
+        *v = if b.bit()? == 0 { b.bits(12)? as i64 - 2047 } else { b.bits(16)? as i64 - 32767 };
     }
-    if o[0] { b.cons(0, 28800)?; }
+    let rot = if o[0] { Some(b.cons(0, 28800)? as u32) } else { None };
     if o[1] { b.bits(12)?; }
     if o[2] { b.bits(12)?; }
     if o[3] { b.regional_list()?; }
     if ext { b.skip_additions()?; }
-    Ok(())
+    Ok(Computed { reference, dx_cm: off[0], dy_cm: off[1], rot })
 }
 
 /// Node offsets are east (x) / north (y) in centimetres from the reference point.
@@ -770,5 +805,25 @@ mod tests {
     fn epoch_days() {
         assert_eq!(days_to_year(1970), 0);
         assert_eq!(days_to_year(2026), 20454); // 2026-01-01
+    }
+}
+
+#[cfg(test)]
+mod computed_lane_tests {
+    use super::*;
+
+    #[test]
+    fn shifted_moves_and_rotates_the_reference_lane() {
+        let (lat0, lon0): (f64, f64) = (40.62, -111.79);
+        let k = 111_320.0 * libm::cos(lat0.to_radians());
+        // reference lane: from the reference point 10 m north
+        let reference = [(lat0, lon0), (lat0 + 10.0 / 111_320.0, lon0)];
+        let east = shifted(&reference, lat0, lon0, &Computed { reference: 1, dx_cm: 366, dy_cm: 0, rot: None });
+        for (p, q) in east.iter().zip(&reference) {
+            assert!(((p.1 - q.1) * k - 3.66).abs() < 1e-6 && (p.0 - q.0).abs() < 1e-12);
+        }
+        // 90 degrees (7200 x 0.0125) clockwise: north becomes east
+        let turned = shifted(&reference, lat0, lon0, &Computed { reference: 1, dx_cm: 0, dy_cm: 0, rot: Some(7200) });
+        assert!(((turned[1].1 - lon0) * k - 10.0).abs() < 1e-6 && ((turned[1].0 - lat0) * 111_320.0).abs() < 1e-6);
     }
 }
