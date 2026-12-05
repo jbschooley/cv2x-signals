@@ -1,0 +1,27 @@
+diff --git a/main/families/c5_c6_c61/cv2x_rx.h b/main/families/c5_c6_c61/cv2x_rx.h
+index e0f99f7..26b4b5d 100644
+--- a/main/families/c5_c6_c61/cv2x_rx.h
++++ b/main/families/c5_c6_c61/cv2x_rx.h
+@@ -117,6 +117,13 @@ static v2g_t v2x_grid;    /* kept across runs: same board clock, same grid; it u
+ #define V2X_ONSET_K10 300u
+ static bool v2x_locked(void) { return v2x_grid.lock && esp_timer_get_time() - v2x_grid.last <= V2G_LOST_US; }
+ 
++/* Only a "STOP" line ends a run. burst_serial_stop_requested() takes any byte as a stop, so a start command the phone
++ * re-sent while the board was already streaming switched it off (2026-12-04: the app often sat at "sent V2XRX"). */
++static bool v2x_stop_line(void) {
++    char line[16];
++    return burst_serial_poll_run_line(line, sizeof(line)) && !strncmp(line, "STOP", 4);
++}
++
+ static void v2x_run(bool agc, unsigned gain) {
+     unsigned ring = V2X_RING;
+     if (!ring_open_sz(ring) && !ring_open_sz(ring = 32768)) {
+@@ -146,7 +153,7 @@ static void v2x_run(bool agc, unsigned gain) {
+     unsigned last_tail = 0;
+     int64_t last_progress = esp_timer_get_time();
+     const char *reason = "stop";
+-    while (!burst_serial_stop_requested()) {
++    while (!v2x_stop_line()) {
+         uint32_t elapsed;
+         bool locked = v2x_align && v2x_locked(), two = locked && v2x_align == 2;
+         int lead = two ? V2X_LEAD2 : V2X_LEAD;
