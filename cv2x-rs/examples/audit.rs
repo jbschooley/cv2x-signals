@@ -50,13 +50,17 @@ fn main() {
     let mut times = Vec::new();
     let mut peak_cap = 0usize;
     let mut tally: BTreeMap<String, usize> = BTreeMap::new();
+    // HARQ=1: combine a transmission that fails alone with its other copy (Decoder::decode_tb_combining)
+    let harq = std::env::var("HARQ").is_ok_and(|v| v == "1");
+    let mut combined = 0u64;
     for p in &paths {
+        let mut cache = cv2x::HarqCache::default();
         for r in Parser::new().feed(&std::fs::read(p).unwrap()) {
             caps += 1;
             let base = LIVE.load(Relaxed);
             PEAK.store(base, Relaxed);
             let t = Instant::now();
-            let tb = d.decode_tb(&r.iq, r.sample_rate, r.foff_hz);
+            let tb = if harq { d.decode_tb_combining(&r.iq, r.sample_rate, r.foff_hz, r.uptime_us as i64, &mut cache) } else { d.decode_tb(&r.iq, r.sample_rate, r.foff_hz) };
             times.push(t.elapsed().as_secs_f64() * 1e3);
             peak_cap = peak_cap.max(PEAK.load(Relaxed) - base);
             let Some(tb) = tb else { continue };
@@ -72,6 +76,8 @@ fn main() {
             };
             *tally.entry(format!("{src} | {key}")).or_default() += 1;
         }
+        combined += cache.combined;
+        if harq { eprintln!("HARQ {}: offered {} paired {} combined {}", p.display(), cache.offered, cache.paired, cache.combined); }
     }
     let (mut spat, mut map) = (0, 0);
     for (k, v) in &tally {
@@ -82,6 +88,9 @@ fn main() {
     times.sort_by(|a, b| a.partial_cmp(b).unwrap());
     let n = times.len().max(1);
     println!("TOTAL {} files, {caps} captures, {tbs} transport blocks, {spat} SPAT blocks, {map} MAP blocks", paths.len());
+    if harq {
+        println!("HARQ {combined} transport blocks decoded only by combining two copies");
+    }
     println!("TIME per capture: mean {:.2} ms, p50 {:.2}, p99 {:.2}, max {:.2} (single thread)",
         times.iter().sum::<f64>() / n as f64, times[n / 2], times[n * 99 / 100], times[n - 1]);
     println!("HEAP peak per capture above baseline: {} KiB", peak_cap / 1024);

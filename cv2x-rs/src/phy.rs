@@ -707,6 +707,39 @@ pub fn decode_pssch_sched(r: &mut Sci, t: &mut Tables) -> Option<(Vec<u8>, Sched
     None
 }
 
+/// One PSSCH transmission's soft values, kept when it did not decode alone, for combining with the other transmission of
+/// the same transport block (SCI format 1: a first transmission and, timeGap subframes later, a retransmission).
+#[derive(Clone, Debug)]
+pub struct SoftCopy {
+    /// subframe start, microseconds on the capture clock
+    pub t_us: i64,
+    pub retx: u32,
+    pub gap_ms: u32,
+    /// transport block bits, modulation order, sub-channels
+    pub a: usize,
+    pub qm: usize,
+    pub len: usize,
+    pub soft: Vec<Vec<F>>,
+}
+
+/// Soft buffer of the transmission at its most likely decode parameters (no alias, the DMRS's nssf, the rv this SCI
+/// implies), or None when the nssf is not known (relative DMRS) or the plan fails.
+pub fn pssch_soft(r: &mut Sci, t: &mut Tables, t_us: i64) -> Option<SoftCopy> {
+    let (base, dm, nssfs, rvs) = pssch_plan(r, t)?;
+    if nssfs.start() != nssfs.end() {
+        return None;
+    }
+    let f = sci_fields(&r.sci);
+    let (_, len) = riv_decode(f[2])?;
+    let zs = equalize(&r.sf, base.kch0, base.msc, &dm, base.delta, 0)?;
+    let mut llr = demod(&zs, base.msc, base.qm, t);
+    descramble(&mut llr, base.nx.wrapping_mul(1 << 14).wrapping_add(base.nssf as u32 * (1 << 9)).wrapping_add(510));
+    let l2 = lte::deinterleave(&llr, base.qm, 10);
+    let soft = turbo::soft_buffer(&l2, base.a, base.qm, rvs[0])?;
+    let t_us = t_us + libm::round(r.t0 as f64 * 1e6 / r.sf.fs2) as i64;
+    Some(SoftCopy { t_us, retx: f[5], gap_ms: f[3], a: base.a, qm: base.qm, len, soft })
+}
+
 /// The PSSCH decode setup shared by the f32 and fixed-point receivers: allocation, MCS, DMRS
 /// (nssf by differential correlation), and the scrambling-nssf and rv candidates to try.
 #[allow(clippy::type_complexity)]
