@@ -197,6 +197,19 @@ final class DriveLogic {
         return deg < 0 ? deg + 360 : deg;
     }
 
+    /** The point metres ahead of lat/lon along a compass bearing. */
+    static double[] ahead(double lat, double lon, double bearing, double metres) {
+        double t = Math.toRadians(bearing);
+        return new double[]{lat + metres * Math.cos(t) / 111320,
+                lon + metres * Math.sin(t) / (111320 * Math.cos(Math.toRadians(lat)))};
+    }
+
+    /** Move bearing from toward to by fraction k, the short way round. */
+    static double ease(double from, double to, double k) {
+        double d = ((to - from) % 360 + 540) % 360 - 180;
+        return ((from + d * k) % 360 + 360) % 360;
+    }
+
     static double angleDiff(double a, double b) {
         double d = Math.abs(a - b) % 360;
         return d > 180 ? 360 - d : d;

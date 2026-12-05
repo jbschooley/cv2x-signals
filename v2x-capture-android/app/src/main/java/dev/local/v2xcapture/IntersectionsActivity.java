@@ -10,6 +10,7 @@ import android.location.LocationManager;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.text.SpannableStringBuilder;
 import android.text.Spanned;
 import android.text.style.ForegroundColorSpan;
@@ -84,6 +85,12 @@ public class IntersectionsActivity extends Activity {
     private double heldBearing;    // travel direction on that approach: the diagram stays oriented to it
     private double posLat = Double.NaN, posLon, posHeading, posAccuracy, posSpeed;
     private double[] headFrom; // where we were when the heading was last set while stopped
+    // GPS fixes come once a second (15 m apart at 35 mph): between them, advance the last fix along its heading
+    private double fixLat = Double.NaN, fixLon;
+    private long fixMs;           // elapsedRealtime of the fix
+    private boolean fixMoving;    // fix had a bearing and speed: safe to extrapolate
+    private static final long PREDICT_MAX_MS = 2000; // no newer fix by then: stop advancing rather than drift
+    private double shownBearing = Double.NaN; // diagram rotation, eased toward heldBearing so turns don't snap
     private final List<double[]> simRoute = new ArrayList<>();
     private long simStartClock;
 
@@ -242,6 +249,7 @@ public class IntersectionsActivity extends Activity {
     private void setSim(boolean on) {
         sim = on;
         posLat = Double.NaN;
+        fixLat = Double.NaN;
         if (on) { locations.removeUpdates(gps); simStartClock = clockMs; }
         else startGps();
         updateButtons();
@@ -275,7 +283,20 @@ public class IntersectionsActivity extends Activity {
             if (Math.hypot(d[0], d[1]) > Math.max(15, 2 * posAccuracy)) { posHeading = DriveLogic.bearing(new double[]{0, 0}, d); headFrom = null; }
         }
         if (loc.hasBearing() && posSpeed > 1) headFrom = null;
+        fixLat = posLat;
+        fixLon = posLon;
+        fixMs = loc.getElapsedRealtimeNanos() / 1_000_000;
+        fixMoving = loc.hasBearing() && posSpeed > 1;
     };
+
+    /** Position now: the last fix, moved on at its speed and heading for the time since it was taken. */
+    private void predictPosition() {
+        if (Double.isNaN(fixLat) || !fixMoving) return;
+        long dt = Math.min(SystemClock.elapsedRealtime() - fixMs, PREDICT_MAX_MS);
+        double[] p = DriveLogic.ahead(fixLat, fixLon, posHeading, posSpeed * Math.max(0, dt) / 1000.0);
+        posLat = p[0];
+        posLon = p[1];
+    }
 
     /** A route through every intersection centre (south to north), offset into the right-hand lanes. */
     private void buildSimRoute() {
@@ -412,7 +433,7 @@ public class IntersectionsActivity extends Activity {
                 if (clockMs > replay.endMs()) { clockMs = replay.startMs(); simStartClock = clockMs; } // loop the sample
                 replay.advanceTo(clockMs);
             }
-            if (sim) updateSimPosition();
+            if (sim) updateSimPosition(); else predictPosition();
             render();
             ui.postDelayed(this, TICK_MS);
         }
@@ -492,7 +513,8 @@ public class IntersectionsActivity extends Activity {
         List<ApproachView.DrawLane> draw = new ArrayList<>();
         for (ApproachView.DrawLane dl : ixNear.drawLanes) draw.add(dl);
         markMine(ixNear, m);
-        view.show(draw, ixNear.lat, ixNear.lon, heldBearing, ixNear.laneWidthM, posLat, posLon, g -> groupNow(ixId, g).state);
+        shownBearing = Double.isNaN(shownBearing) ? heldBearing : DriveLogic.ease(shownBearing, heldBearing, 0.3);
+        view.show(draw, ixNear.lat, ixNear.lon, shownBearing, ixNear.laneWidthM, posLat, posLon, g -> groupNow(ixId, g).state);
 
         title.setText((inside ? "in intersection" : String.format(Locale.US, "%.0f m", m.toStopBarM)) + " · " + ixNear.name
                 + (offApproach ? " (nearby)" : ""));

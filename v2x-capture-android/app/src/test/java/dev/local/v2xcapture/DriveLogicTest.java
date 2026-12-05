@@ -103,4 +103,14 @@ public class DriveLogicTest {
         assertEquals(3, q.get(0).groups.get(0).group);              // current on top
         assertEquals(2, q.get(q.size() - 1).groups.get(0).group);   // ended phase at the bottom
     }
+
+    @Test
+    public void predictsPositionBetweenFixesAndEasesRotationTheShortWay() {
+        double[] p = DriveLogic.ahead(LAT, LON, 90, 15.6); // one second east at 35 mph
+        double[] en = DriveLogic.enu(LAT, LON, p[0], p[1]);
+        assertEquals(15.6, en[0], 0.01);
+        assertEquals(0, en[1], 0.01);
+        assertEquals(5, DriveLogic.ease(350, 20, 0.5), 1e-9);  // across north, not the long way
+        assertEquals(340, DriveLogic.ease(20, 300, 0.5), 1e-9);
+    }
 }
