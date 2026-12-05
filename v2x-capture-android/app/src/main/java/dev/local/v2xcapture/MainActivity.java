@@ -165,7 +165,14 @@ public class MainActivity extends Activity {
         }
 
         @Override
-        public void onState(String s) { state = s; android.util.Log.i("UsbLink", "state: " + s); ui.post(MainActivity.this::render); }
+        public void onState(String s) {
+            state = s;
+            android.util.Log.i("UsbLink", "state: " + s);
+            synchronized (this) { // in the session's stats.csv too, so a start that never got going can be traced
+                if (stats != null) { stats.println(Instant.now() + ",\"STATE " + s.replace('"', '\'') + "\""); stats.flush(); }
+            }
+            ui.post(MainActivity.this::render);
+        }
 
         @Override
         public void onEnd() {

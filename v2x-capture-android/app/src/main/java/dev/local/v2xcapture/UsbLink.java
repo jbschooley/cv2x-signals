@@ -39,7 +39,7 @@ final class UsbLink extends Thread {
     /** Capture options appended to "V2XRX"; with more than one, the link rotates through them every ROTATE_MS. */
     private final String[] modes;
     static final long ROTATE_MS = 30_000;
-    /** Test rotation for drives: firmware defaults, busy sub-channels only, and that with two-part alignment. */
+    /** Test rotation for drives: D1 with the old wide test, and D1 with the default (either) wide test. */
     static final String[] TEST_MODES = {"D1 W0", "D1"}; // old wide (MAP) test vs either test (default), firmware wide.patch
 
     UsbLink(UsbManager mgr, UsbDevice device, Sink sink, String[] modes) {
@@ -109,7 +109,7 @@ final class UsbLink extends Thread {
                 if (!r.queue(bb)) { sink.onState("cannot queue USB read"); return; }
                 reqs.add(r);
             }
-            long total = 0;
+            long total = 0, lastByte = 0;
             boolean receiving = false;
             Lines lines = new Lines();
             // the board may have just reset: start once it has booted, and again whenever records stop for 5 s
@@ -135,10 +135,12 @@ final class UsbLink extends Thread {
                     nextStart = now;
                     rotateAt = now + ROTATE_MS;
                 }
-                if (stopAt == 0 && switchBy == 0 && now >= nextStart) {
+                // (re)start only after 5 s of silence: during a run the firmware takes any byte as STOP, so a start
+                // sent to a board that is streaming (but not yet giving us whole records) would switch it off
+                if (stopAt == 0 && switchBy == 0 && now >= nextStart && now - lastByte >= 5000) {
                     write(conn, out, startCommand(mode));
                     nextStart = now + 5000;
-                    sink.onState("sent V2XRX, waiting for records");
+                    sink.onState("sent " + startCommand(mode).trim() + ", waiting for records (" + total + " bytes so far)");
                     receiving = false;
                 }
                 android.hardware.usb.UsbRequest done;
@@ -156,6 +158,7 @@ final class UsbLink extends Thread {
                 if (n <= 0) continue;
                 if (total == 0) Log.i(TAG, "first bytes from the board: " + n);
                 total += n;
+                lastByte = System.currentTimeMillis();
                 if (sink.onData(chunk) > 0) {
                     if (stopAt == 0 && !receiving) { sink.onState("receiving"); receiving = true; }
                     nextStart = System.currentTimeMillis() + 5000;
