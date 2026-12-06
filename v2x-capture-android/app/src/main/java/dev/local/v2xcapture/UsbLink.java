@@ -112,6 +112,7 @@ final class UsbLink extends Thread {
             }
             long total = 0, lastByte = 0;
             boolean receiving = false;
+            int unanswered = 0; // starts sent while the board has sent nothing at all on this connection
             Lines lines = new Lines();
             // the board may have just reset: start once it has booted, and again whenever records stop for 5 s
             long nextStart = System.currentTimeMillis() + 3000, stopAt = 0;
@@ -139,6 +140,16 @@ final class UsbLink extends Thread {
                 // (re)start only after 5 s of silence: during a run the firmware takes any byte as STOP, so a start
                 // sent to a board that is streaming (but not yet giving us whole records) would switch it off
                 if (stopAt == 0 && switchBy == 0 && now >= nextStart && now - lastByte >= 5000) {
+                    // Silent after two starts: on some cold power-ups the firmware never starts answering (seen on 4
+                    // of 8 drive starts, 2026-12-05) and only a power cycle helped. RTS resets the chip in the USB
+                    // hardware, as esptool does; it re-enumerates and MainActivity reconnects on the attach.
+                    if (total == 0 && comm >= 0 && ++unanswered > 2) {
+                        sink.onState("no answer from the board: resetting it");
+                        conn.controlTransfer(0x21, 0x22, 0x02, comm, null, 0, 1000); // DTR off, RTS on: reset
+                        try { Thread.sleep(100); } catch (InterruptedException ignored) { }
+                        conn.controlTransfer(0x21, 0x22, 0x00, comm, null, 0, 1000); // release: boot normally
+                        break;
+                    }
                     write(conn, out, startCommand(mode));
                     nextStart = now + 5000;
                     sink.onState("sent " + startCommand(mode).trim() + ", waiting for records (" + total + " bytes so far)");
