@@ -1,0 +1,97 @@
+diff --git a/main/families/c5_c6_c61/cv2x_cont.h b/main/families/c5_c6_c61/cv2x_cont.h
+index 2244c36..69ab8f1 100644
+--- a/main/families/c5_c6_c61/cv2x_cont.h
++++ b/main/families/c5_c6_c61/cv2x_cont.h
+@@ -134,8 +134,8 @@ static void v2c_run(unsigned gain) {
+         return;
+     }
+     char msg[256];
+-    snprintf(msg, sizeof(msg), "OK V2XC gain=%u lsb=%u dec=%u k10=%u ring=%u heap=%u\n", gain_code, pe.lsb, v2c_dec, v2c_k10,
+-             st_ring_size, (unsigned)heap_caps_get_free_size(MALLOC_CAP_8BIT));
++    snprintf(msg, sizeof(msg), "OK V2XC gain=%u lsb=%u dec=%u k10=%u ring=%u heap=%u%s\n", gain_code, pe.lsb, v2c_dec, v2c_k10,
++             st_ring_size, (unsigned)heap_caps_get_free_size(MALLOC_CAP_8BIT), boot_info);
+     reply(msg);
+ 
+     static uint32_t seq;
+diff --git a/main/families/c5_c6_c61/receiver.c b/main/families/c5_c6_c61/receiver.c
+index 2b118af..29089d2 100644
+--- a/main/families/c5_c6_c61/receiver.c
++++ b/main/families/c5_c6_c61/receiver.c
+@@ -188,6 +188,30 @@ static bool acquire_iq(unsigned n,unsigned divider,unsigned *capture_us) {
+     return true;
+ }
+ 
++/* Boot breadcrumbs: some cold power-ups from the phone left the board enumerated but silent until reset (4 of 8
++ * drive starts, 2026-12-05).  LP RAM survives a reset but not power-off, so the next boot reports how far the previous
++ * one got and every reset reason since power-on (esp_reset_reason codes), appended to the OK V2XC line. */
++#include "esp_attr.h"
++#include "esp_system.h"
++#define BOOT_MAGIC 0x56324252u
++RTC_NOINIT_ATTR static uint32_t bc_magic, bc_stage, bc_boots;
++RTC_NOINIT_ATTR static uint8_t bc_reasons[16];
++static char boot_info[96];
++static inline void boot_mark(uint32_t stage) { bc_stage = stage; }
++static void boot_begin(void) {
++    unsigned r = (unsigned)esp_reset_reason();
++    if (bc_magic != BOOT_MAGIC || r == ESP_RST_POWERON) {
++        bc_magic = BOOT_MAGIC; bc_boots = 0; bc_stage = 0; memset(bc_reasons, 0, sizeof(bc_reasons));
++    }
++    uint32_t prev = bc_stage;
++    bc_boots++;
++    if (r < sizeof(bc_reasons) && bc_reasons[r] < 255) bc_reasons[r]++;
++    int l = snprintf(boot_info, sizeof(boot_info), " boot=%" PRIu32 " prev_stage=%" PRIu32 " reset=%u rst=", bc_boots, prev, r);
++    for (unsigned k = 0; k < sizeof(bc_reasons); k++)
++        if (bc_reasons[k] && l < (int)sizeof(boot_info) - 10) l += snprintf(boot_info + l, sizeof(boot_info) - l, "%u:%u,", k, bc_reasons[k]);
++    boot_mark(1);
++}
++
+ #if CONFIG_IDF_TARGET_ESP32C5
+ #include "c5_opt.h"        /* ESPsoup extensions (register-level engine, DSP, continuous capture) */
+ #if defined(C5_GAP_PROBE)
+@@ -255,31 +279,38 @@ static void handle_command(char *line);
+ 
+ void app_main(void) {
+ 
++    boot_begin();
+     esp_log_level_set("*",ESP_LOG_NONE);
+     esp_err_t e=nvs_flash_init();
+     if(e==ESP_ERR_NVS_NO_FREE_PAGES||e==ESP_ERR_NVS_NEW_VERSION_FOUND) {
+         ESP_ERROR_CHECK(nvs_flash_erase());e=nvs_flash_init();
+     }
+     ESP_ERROR_CHECK(e);
++    boot_mark(2);
+     usb_serial_jtag_driver_config_t usb={.tx_buffer_size=512,.rx_buffer_size=512};
+     ESP_ERROR_CHECK(usb_serial_jtag_driver_install(&usb));
++    boot_mark(3);
+     ESP_ERROR_CHECK(esp_event_loop_create_default());
+     wifi_init_config_t cfg=WIFI_INIT_CONFIG_DEFAULT();
+ #if CONFIG_IDF_TARGET_ESP32C61 || CONFIG_IDF_TARGET_ESP32C6 || CONFIG_IDF_TARGET_ESP32C5
+     cfg.static_rx_buf_num=4;
+ #endif
+     ESP_ERROR_CHECK(esp_wifi_init(&cfg));
++    boot_mark(4);
+     ESP_ERROR_CHECK(esp_wifi_set_storage(WIFI_STORAGE_RAM));
+     ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_NULL));
+     ESP_ERROR_CHECK(esp_wifi_start());
+     ESP_ERROR_CHECK(esp_wifi_set_ps(WIFI_PS_NONE));
+     ESP_ERROR_CHECK(esp_wifi_set_promiscuous(true));
+     ESP_ERROR_CHECK(esp_wifi_set_channel(1,WIFI_SECOND_CHAN_NONE));
++    boot_mark(5);
+     prepare_rx();
++    boot_mark(6);
+     esp_log_level_set("*",ESP_LOG_NONE);
+     (void)usb_serial_jtag_wait_tx_done(pdMS_TO_TICKS(100));
+     ESP_ERROR_CHECK(usb_serial_jtag_driver_uninstall());
+     burst_serial_init();
++    boot_mark(7);
+     char line[128];int owner=-1;int64_t lease_deadline=0;
+     for(;;) {
+         if(esp_timer_get_time()>=lease_deadline)owner=-1;
+@@ -289,6 +320,7 @@ void app_main(void) {
+         if(owner>=0 && owner!=port){reply("ERR busy\n");continue;}
+         if(status<0){reply("ERR command_length\n");continue;}
+         owner=port;
++        boot_mark(8); /* a command arrived: this boot answers */
+         handle_command(line);
+         if(!strcmp(line,"RELEASE"))owner=-1;
+         lease_deadline=esp_timer_get_time()+5000000;
