@@ -42,11 +42,12 @@ impl Decoder {
     }
 
     /// One capture -> transport block bytes (PHY only), or None.
-    pub fn decode_tb(&mut self, iq: &[u8], sample_rate: u32, foff_hz: i32) -> Option<alloc::vec::Vec<u8>> {
+    /// `gapfree`: the record is an ESPsoup V2XC window (`Record::gapfree`), searched only where its subframe starts.
+    pub fn decode_tb(&mut self, iq: &[u8], sample_rate: u32, foff_hz: i32, gapfree: bool) -> Option<alloc::vec::Vec<u8>> {
         if iq.len() < 64 || sample_rate < 1_000_000 || sample_rate > 40_000_000 {
             return None; // not a plausible capture: refuse rather than allocate for nonsense
         }
-        let mut sci = phy::receive_sci(iq, sample_rate, foff_hz, &mut self.tables)?;
+        let mut sci = phy::receive_sci_at(iq, sample_rate, foff_hz, &mut self.tables, gapfree)?;
         phy::decode_pssch(&mut sci, &mut self.tables)
     }
 
@@ -68,7 +69,7 @@ impl Decoder {
 
     /// One capture -> MAP/SPaT messages (empty if nothing decodes or it's another message type).
     pub fn decode(&mut self, iq: &[u8], sample_rate: u32, foff_hz: i32) -> alloc::vec::Vec<Message> {
-        self.decode_tb(iq, sample_rate, foff_hz).and_then(|tb| l2::decode(&tb, self.year).ok()).unwrap_or_default()
+        self.decode_tb(iq, sample_rate, foff_hz, false).and_then(|tb| l2::decode(&tb, self.year).ok()).unwrap_or_default()
     }
 }
 
@@ -134,11 +135,11 @@ pub fn combine(a: &phy::SoftCopy, b: &phy::SoftCopy) -> Option<alloc::vec::Vec<u
 impl Decoder {
     /// `decode_tb`, keeping the soft values when the transport block fails: Ok(block), Err(copy to combine), or None
     /// (no SCI, or soft values unavailable). `t_us`: capture start on the receiver's clock (ITSQ header uptime).
-    pub fn decode_tb_attempt(&mut self, iq: &[u8], sample_rate: u32, foff_hz: i32, t_us: i64) -> Option<Result<alloc::vec::Vec<u8>, phy::SoftCopy>> {
+    pub fn decode_tb_attempt(&mut self, iq: &[u8], sample_rate: u32, foff_hz: i32, t_us: i64, gapfree: bool) -> Option<Result<alloc::vec::Vec<u8>, phy::SoftCopy>> {
         if iq.len() < 64 || sample_rate < 1_000_000 || sample_rate > 40_000_000 {
             return None;
         }
-        let mut sci = phy::receive_sci(iq, sample_rate, foff_hz, &mut self.tables)?;
+        let mut sci = phy::receive_sci_at(iq, sample_rate, foff_hz, &mut self.tables, gapfree)?;
         if let Some(tb) = phy::decode_pssch(&mut sci, &mut self.tables) {
             return Some(Ok(tb));
         }
@@ -149,8 +150,8 @@ impl Decoder {
     /// of the same transport block if `cache` holds it (else kept for when that arrives). With decode threads, call
     /// `decode_tb_attempt`, then `pair` under the cache's lock and `combine` outside it. A soft-combining sweep: each
     /// copy alone fails from sigma 0.8, the two together decode up to 1.1 (turbo tests).
-    pub fn decode_tb_combining(&mut self, iq: &[u8], sample_rate: u32, foff_hz: i32, t_us: i64, cache: &mut HarqCache) -> Option<alloc::vec::Vec<u8>> {
-        match self.decode_tb_attempt(iq, sample_rate, foff_hz, t_us)? {
+    pub fn decode_tb_combining(&mut self, iq: &[u8], sample_rate: u32, foff_hz: i32, t_us: i64, gapfree: bool, cache: &mut HarqCache) -> Option<alloc::vec::Vec<u8>> {
+        match self.decode_tb_attempt(iq, sample_rate, foff_hz, t_us, gapfree)? {
             Ok(tb) => Some(tb),
             Err(c) => {
                 let (a, b) = cache.pair(c)?;

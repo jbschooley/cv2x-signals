@@ -582,7 +582,18 @@ fn decode_pscch(sf: &Subframe, prb: usize, ncs_idx: usize, delta: isize, t: &mut
 /// Both IQ orientations, every whole-symbol alignment whose DMRS score is near the best one (shifts
 /// of 3 symbols also correlate), stopping at the first CRC pass.
 pub fn receive_sci(raw: &[u8], fs: u32, foff_hz: i32, t: &mut Tables) -> Option<Sci> {
+    receive_sci_at(raw, fs, foff_hz, t, false)
+}
+
+/// `receive_sci`; `gapfree`: an ESPsoup V2XC window (`Record::gapfree`), which opens 60 us before the burst's onset in
+/// the non-conjugated orientation, so only subframe starts within a symbol of that are searched. On the 2026-12-05
+/// drives 99% of V2XC decodes started there; searching only those took 10.0 ms per capture against 17.0 (Mac) and
+/// decoded 2,106 of 2,116 transport blocks.
+pub fn receive_sci_at(raw: &[u8], fs: u32, foff_hz: i32, t: &mut Tables, gapfree: bool) -> Option<Sci> {
     for conj in [false, true] {
+        if gapfree && conj {
+            break;
+        }
         let mut sf = Subframe::new(raw, fs, foff_hz, conj, t);
         let mut cand = alloc::collections::BTreeSet::new();
         for p in sf.occupied_prbs(t) {
@@ -599,7 +610,11 @@ pub fn receive_sci(raw: &[u8], fs: u32, foff_hz: i32, t: &mut Tables) -> Option<
         let prbs: Vec<usize> = cand.into_iter().collect();
         let mut tops = Vec::new(); // score, prb, ncs, delta, t0
         let mut smax = 0 as F;
+        let fs2 = 30.72e6 * sf.nfft as f64 / 2048.0;
         for t0 in sf.alignments() {
+            if gapfree && !(-15.0..=135.0).contains(&(t0 as f64 / fs2 * 1e6)) {
+                continue; // window start + 60 us, +- one 71 us symbol
+            }
             sf.set_t0(t0);
             sf.prepare(&DMRS_SYMS, t); // DMRS-first: only these 4 symbols are needed for the search
             if let Some(b) = find_pscch(&sf, &prbs, t) {

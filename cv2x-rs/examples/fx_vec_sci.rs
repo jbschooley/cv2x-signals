@@ -33,7 +33,7 @@ fn main() {
         PEAK.store(LIVE.load(Relaxed), Relaxed);
         let base = LIVE.load(Relaxed);
         let t = Instant::now();
-        let fl = d.decode_tb(raw, s.fs, s.foff_hz);
+        let fl = d.decode_tb(raw, s.fs, s.foff_hz, false);
         println!("sci_fx ok={} {:.2} ms peak {} B search_macs {} | f32 full decode ok={} {:.2} ms peak {} B",
             fx.is_some(), dt, pk, st.search_macs, fl.is_some(), t.elapsed().as_secs_f64() * 1e3, PEAK.load(Relaxed) - base);
     }

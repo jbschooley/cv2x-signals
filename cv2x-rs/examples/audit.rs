@@ -52,6 +52,7 @@ fn main() {
     let mut tally: BTreeMap<String, usize> = BTreeMap::new();
     // HARQ=1: combine a transmission that fails alone with its other copy (Decoder::decode_tb_combining)
     let harq = std::env::var("HARQ").is_ok_and(|v| v == "1");
+    let force_gapfree = std::env::var("GAPFREE").is_ok_and(|v| v == "1");
     let mut combined = 0u64;
     for p in &paths {
         let mut cache = cv2x::HarqCache::default();
@@ -60,7 +61,9 @@ fn main() {
             let base = LIVE.load(Relaxed);
             PEAK.store(base, Relaxed);
             let t = Instant::now();
-            let tb = if harq { d.decode_tb_combining(&r.iq, r.sample_rate, r.foff_hz, r.uptime_us as i64, &mut cache) } else { d.decode_tb(&r.iq, r.sample_rate, r.foff_hz) };
+            // GAPFREE=1: treat every 20 MS/s record as V2XC, for recordings made before the firmware marked them
+            let gf = r.gapfree || (force_gapfree && r.sample_rate == 20_000_000);
+            let tb = if harq { d.decode_tb_combining(&r.iq, r.sample_rate, r.foff_hz, r.uptime_us as i64, gf, &mut cache) } else { d.decode_tb(&r.iq, r.sample_rate, r.foff_hz, gf) };
             times.push(t.elapsed().as_secs_f64() * 1e3);
             peak_cap = peak_cap.max(PEAK.load(Relaxed) - base);
             let Some(tb) = tb else { continue };

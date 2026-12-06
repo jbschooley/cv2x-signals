@@ -22,7 +22,7 @@ fn phy_matches_python_on_fixture_captures() {
     let (mut want, mut same, mut extra) = (0, 0, 0);
     for (r, e) in recs.iter().zip(&exp) {
         assert_eq!(r.seq.to_string(), e[0]);
-        let got = d.decode_tb(&r.iq, r.sample_rate, r.foff_hz);
+        let got = d.decode_tb(&r.iq, r.sample_rate, r.foff_hz, r.gapfree);
         if e[2] == "-" {
             // the Python lacks the off-centre per-symbol phase fix (phy.rs prepare), so it misses some of those
             assert!(got.is_none() || r.foff_hz != 0, "seq {} decoded but the Python didn't", r.seq);

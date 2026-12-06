@@ -15,8 +15,14 @@ pub struct Record {
     pub mhz: u16,
     pub sample_rate: u32,
     pub foff_hz: i32,
+    /// ESPsoup V2XC gap-free window (header bytes 22/23 = 1, GAPFREE_FLAGS): the subframe starts one symbol in.
+    pub gapfree: bool,
     pub iq: Vec<u8>,
 }
+
+/// Header byte 23 of a V2XC window. Stock 2.2.7 uses byte 23 for other values (0, 1, 3-7, 127, 252-255 seen) and
+/// sets bit 3 often, so V2XC is marked by this whole value together with byte 22 = 1.
+pub const GAPFREE_FLAGS: u8 = 0x41;
 
 fn u32le(b: &[u8], i: usize) -> u32 {
     u32::from_le_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]])
@@ -53,6 +59,7 @@ impl Parser {
                 mhz: u16::from_le_bytes([b[s + 20], b[s + 21]]),
                 sample_rate: u32le(b, s + 24),
                 foff_hz: u32le(b, s + 28) as i32,
+                gapfree: b[s + 22] == 1 && b[s + 23] == GAPFREE_FLAGS,
                 iq: b[s + HDR..s + HDR + n].to_vec(),
             });
             end = s + HDR + n;
@@ -70,4 +77,27 @@ impl Parser {
 
 fn find(b: &[u8], from: usize) -> Option<usize> {
     b.get(from..)?.windows(4).position(|w| w == MAGIC).map(|p| p + from)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rec(b22: u8, b23: u8) -> Vec<u8> {
+        let mut h = alloc::vec![0u8; HDR + 4];
+        h[..4].copy_from_slice(MAGIC);
+        h[22] = b22;
+        h[23] = b23;
+        h[32] = 4;
+        h
+    }
+
+    #[test]
+    fn marks_only_v2xc_windows_gapfree() {
+        let mut s = rec(1, GAPFREE_FLAGS);
+        s.extend(rec(1, 1)); // V2XRX D1 selected
+        s.extend(rec(8, 8)); // stock 2.2.7 sets bit 3 of byte 23 often
+        let r = Parser::new().feed(&s);
+        assert_eq!(r.iter().map(|r| r.gapfree).collect::<Vec<_>>(), [true, false, false]);
+    }
 }
