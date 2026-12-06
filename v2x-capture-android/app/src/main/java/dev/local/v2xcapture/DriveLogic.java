@@ -80,9 +80,6 @@ final class DriveLogic {
             double k = (LOOKAHEAD_M - len) / seg;
             pts.add(new double[]{b[0] + (b[0] - a[0]) * k, b[1] + (b[1] - a[1]) * k});
         }
-        // travel direction = from upstream towards the stop bar
-        double laneBearing = bearing(pts.get(1), pts.get(0));
-        if (angleDiff(headingDeg, laneBearing) > MAX_HEADING_DIFF) return null;
         double[] p = enu(lat0, lon0, lat, lon);
         double bestD = Double.MAX_VALUE, along = 0, run = 0;
         for (int i = 1; i < pts.size(); i++) {
@@ -92,6 +89,9 @@ final class DriveLogic {
             double t = ((p[0] - s0[0]) * (s1[0] - s0[0]) + (p[1] - s0[1]) * (s1[1] - s0[1])) / (sl * sl);
             double tMin = i == 1 ? -STOP_BAR_SLACK_M / sl : 0;
             if (t < tMin || t > 1) { run += sl; continue; } // only count fixes alongside the approach
+            // heading against the segment we're beside (travel = upstream to stop bar), not the last one: interchange
+            // approaches curve, and the stop-bar segment alone dropped I-15 & 1200 S Orem from ~300 to ~150 m out
+            if (angleDiff(headingDeg, bearing(s1, s0)) > MAX_HEADING_DIFF) { run += sl; continue; }
             double d = Math.abs((p[0] - s0[0]) * (s1[1] - s0[1]) - (p[1] - s0[1]) * (s1[0] - s0[0])) / sl;
             if (d < bestD) { bestD = d; along = Math.max(0, run + t * sl); }
             run += sl;

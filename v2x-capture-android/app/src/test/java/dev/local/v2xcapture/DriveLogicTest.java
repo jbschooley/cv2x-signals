@@ -113,4 +113,16 @@ public class DriveLogicTest {
         assertEquals(5, DriveLogic.ease(350, 20, 0.5), 1e-9);  // across north, not the long way
         assertEquals(340, DriveLogic.ease(20, 300, 0.5), 1e-9);
     }
+
+    @Test
+    public void followsACurvedApproachUsingTheSegmentAlongside() {
+        // last 50 m run north to the stop bar; before that the road comes from the west (heading east)
+        DriveLogic.Lane curved = new DriveLogic.Lane(2, 1, 1, new double[][]{
+                {LAT, LON}, {LAT - 50 * M, LON}, {LAT - 60 * M, LON - 100 * LON_M}});
+        curved.movements.put('S', 2);
+        DriveLogic.Match m = DriveLogic.match(List.of(curved), LAT - 57 * M, LON - 70 * LON_M, 84, 4, 3.66);
+        assertNotNull(m);   // heading east on the western leg: on the approach
+        assertEquals(2, m.intersection);
+        assertNull(DriveLogic.match(List.of(curved), LAT - 57 * M, LON - 70 * LON_M, 264, 4, 3.66)); // driving away
+    }
 }
