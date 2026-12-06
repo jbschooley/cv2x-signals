@@ -1,0 +1,108 @@
+diff --git a/main/families/c5_c6_c61/cv2x_cont.h b/main/families/c5_c6_c61/cv2x_cont.h
+index e8657f5..2244c36 100644
+--- a/main/families/c5_c6_c61/cv2x_cont.h
++++ b/main/families/c5_c6_c61/cv2x_cont.h
+@@ -44,23 +44,37 @@ static void v2c_tables(void) {
+  * (1.43 ms), and overran it on every window; spread out it costs ~6% of the CPU at the USB's ~38 windows/s. */
+ #define V2C_STAGE (PC_BANK1 + PE_RING)   /* 73,728 bytes free after the ring (parlio_cap.h: "the rest of bank 1 stays untouched") */
+ #define V2C_DRAIN 2048u                  /* input bytes averaged per block: ~17k cycles, next to ~15k for the energy */
+-static unsigned v2c_stage_pos, v2c_stage_n;   /* input bytes done / total; n = 0: the stage is free */
++/* The stage is a ring, so the next window can be staged while one is still being averaged (~4.4 ms each).  With a
++ * single stage every window ending in that time was lost: 3-4 ms retransmissions, a transmission's next subframe, a
++ * second sender right after the first (4,287 of 26,796 windows on the 2026-12-05 drives). */
++#define V2C_STAGE_SZ (PC_BANK1_SIZE - PE_RING)   /* multiple of 4: word reads never straddle the wrap */
++#define V2C_PEND 4
++static uint32_t v2c_st_head, v2c_st_tail;     /* free-running staged / averaged input byte counters */
++static struct { uint8_t h[V2X_HEADER]; unsigned n; } v2c_pend[V2C_PEND];
++static unsigned v2c_pend_r, v2c_pend_w;       /* FIFO of staged windows */
++static unsigned v2c_left;                     /* input bytes still to average of the front window; 0: its header is not out yet */
++static inline bool v2c_mid_record(void) { return v2c_left != 0; }
++static void v2c_stage_put(const uint8_t *src, unsigned n) {
++    unsigned off = v2c_st_head % V2C_STAGE_SZ, k = n > V2C_STAGE_SZ - off ? V2C_STAGE_SZ - off : n;
++    memcpy(V2C_STAGE + off, src, k);
++    if (n > k) memcpy(V2C_STAGE, src + k, n - k);
++    v2c_st_head += n;
++}
+ 
+ /* Queue header + n payload bytes from absolute ring position p (40 MS/s bytes): D1 as they are, D2 staged. */
+ static bool v2c_queue(const pe_t *e, const uint8_t *h, uint64_t p, unsigned n) {
+-    unsigned out = v2c_dec == 2 ? n / 2 : n;
+-    if ((v2c_dec == 2 && v2c_stage_n) || ring_used() + V2X_HEADER + out > st_ring_size) return false;
+     unsigned off = (unsigned)(p % PE_RING), k = n > PE_RING - off ? PE_RING - off : n;
+     if (v2c_dec == 1) {
++        if (ring_used() + V2X_HEADER + n > st_ring_size) return false;
+         ring_put(h, V2X_HEADER);
+         ring_put(e->ring + off, k);
+         if (n > k) ring_put(e->ring, n - k);
+-    } else {
+-        memcpy(V2C_STAGE, e->ring + off, k);
+-        if (n > k) memcpy(V2C_STAGE + k, e->ring, n - k);
+-        ring_put(h, V2X_HEADER);   /* room for the whole record was checked; nothing else is queued until it is done */
+-        v2c_stage_pos = 0;
+-        v2c_stage_n = n;
++    } else {   /* header goes out when its window's averaging starts (v2c_drain) */
++        if (v2c_pend_w - v2c_pend_r == V2C_PEND || V2C_STAGE_SZ - (v2c_st_head - v2c_st_tail) < n) return false;
++        v2c_stage_put(e->ring + off, k);
++        if (n > k) v2c_stage_put(e->ring, n - k);
++        memcpy(v2c_pend[v2c_pend_w % V2C_PEND].h, h, V2X_HEADER);
++        v2c_pend[v2c_pend_w++ % V2C_PEND].n = n;
+     }
+     ring_pump();
+     return true;
+@@ -70,23 +84,31 @@ static bool v2c_queue(const pe_t *e, const uint8_t *h, uint64_t p, unsigned n) {
+  * signed nibble into nibble + 8; the low (I) and high (Q) nibbles of neighbouring bytes add up in one byte, >> 1 gives
+  * floor(sum / 2) + 8, ^ 8 takes the 8 back off (checked against the plain formula for all byte pairs). */
+ static void v2c_drain(unsigned max_in) {
+-    if (!v2c_stage_n) return;
+     uint8_t buf[256];
+-    unsigned end = v2c_stage_pos + max_in < v2c_stage_n ? v2c_stage_pos + max_in : v2c_stage_n;
+     const uint32_t *r = (const uint32_t *)V2C_STAGE;
+-    while (v2c_stage_pos < end) {
+-        unsigned m = (end - v2c_stage_pos) / 2 > sizeof(buf) ? sizeof(buf) : (end - v2c_stage_pos) / 2;
++    while (max_in) {
++        if (!v2c_left) {   /* start the next staged window once the USB ring has room for all of it */
++            if (v2c_pend_r == v2c_pend_w) break;
++            unsigned n = v2c_pend[v2c_pend_r % V2C_PEND].n;
++            if (ring_used() + V2X_HEADER + n / 2 > st_ring_size) break;
++            ring_put(v2c_pend[v2c_pend_r % V2C_PEND].h, V2X_HEADER);
++            v2c_left = n;
++        }
++        unsigned todo = v2c_left < max_in ? v2c_left : max_in;
++        unsigned off = v2c_st_tail % V2C_STAGE_SZ;
++        if (todo > V2C_STAGE_SZ - off) todo = V2C_STAGE_SZ - off;   /* to the wrap; the next pass continues at 0 */
++        unsigned m = todo / 2 > sizeof(buf) ? sizeof(buf) : todo / 2;
+         for (unsigned j = 0; j < m; j += 2) {
+-            uint32_t w = r[(v2c_stage_pos >> 2) + j / 2] ^ 0x88888888u;
++            uint32_t w = r[(off >> 2) + j / 2] ^ 0x88888888u;
+             uint32_t L = w & 0x0F0F0F0Fu, H = (w >> 4) & 0x0F0F0F0Fu;
+             uint32_t o = ((((L + (L >> 8)) >> 1) & 0x000F000Fu) | ((((H + (H >> 8)) >> 1) & 0x000F000Fu) << 4)) ^ 0x00880088u;
+             buf[j] = (uint8_t)o;
+             buf[j + 1] = (uint8_t)(o >> 16);
+         }
+         ring_put(buf, m);
+-        v2c_stage_pos += 2 * m;
++        v2c_st_tail += 2 * m; v2c_left -= 2 * m; max_in -= 2 * m;
++        if (!v2c_left) v2c_pend_r++;
+     }
+-    if (v2c_stage_pos >= v2c_stage_n) v2c_stage_n = 0;
+     ring_pump();
+ }
+ 
+@@ -103,7 +125,7 @@ static void v2c_run(unsigned gain) {
+     rx_ready = false;
+     prepare_rx();
+     if (!pc_use_bank1()) v2c_dec = 1;   /* D2 stages in bank 1 */
+-    v2c_stage_n = 0;
++    v2c_st_head = v2c_st_tail = 0; v2c_pend_r = v2c_pend_w = 0; v2c_left = 0;
+     static pe_t pe;
+     if (pe_start(&pe)) {
+         ring_close();
+@@ -186,7 +208,7 @@ static void v2c_run(unsigned gain) {
+         v2c_drain(V2C_DRAIN);
+         /* Once a second a status line, so a host sees the board is running even with nothing on the air (the app
+          * restarts a receiver after 5 s of silence).  Not between a staged record's header and its payload. */
+-        if (esp_timer_get_time() >= next_hb && !v2c_stage_n) {
++        if (esp_timer_get_time() >= next_hb && !v2c_mid_record()) {
+             next_hb += 1000000;
+             int l = snprintf(msg, sizeof(msg), "HB V2XC bursts=%" PRIu32 " queued=%" PRIu32 " lost=%" PRIu32 " overruns=%" PRIu32 "\n",
+                              bursts, queued, lost, pe.overruns);
