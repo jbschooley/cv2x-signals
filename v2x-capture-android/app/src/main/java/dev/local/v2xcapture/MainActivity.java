@@ -226,8 +226,8 @@ public class MainActivity extends Activity {
         useUsb.setChecked(true);
         rotateModes = new CheckBox(this);
         rotateModes.setText("Test: alternate capture modes every 30 s (V2XRX D1, gap-free V2XC)");
-        rotateModes.setChecked(getPreferences(MODE_PRIVATE).getBoolean("rotateModes", false));
-        rotateModes.setOnCheckedChangeListener((box, on) -> getPreferences(MODE_PRIVATE).edit().putBoolean("rotateModes", on).apply());
+        rotateModes.setChecked(getPreferences(MODE_PRIVATE).getBoolean("rotateModes2", false));
+        rotateModes.setOnCheckedChangeListener((box, on) -> getPreferences(MODE_PRIVATE).edit().putBoolean("rotateModes2", on).apply());
         Button intersections = new Button(this);
         intersections.setText("Drive view");
         intersections.setOnClickListener(v -> startActivity(new android.content.Intent(this, IntersectionsActivity.class)));
@@ -327,7 +327,7 @@ public class MainActivity extends Activity {
             receivers.put("usb", r);
         }
         r.state = "opening USB";
-        usbLink = r.link = new UsbLink(usb, dev, r, rotateModes.isChecked() ? UsbLink.TEST_MODES : new String[]{""});
+        usbLink = r.link = new UsbLink(usb, dev, r, rotateModes.isChecked() ? UsbLink.TEST_MODES : new String[]{"V2XC"});
         usbLink.start();
         render();
     }
