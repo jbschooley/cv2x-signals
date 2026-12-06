@@ -1,0 +1,13 @@
+diff --git a/main/families/c5_c6_c61/cv2x_cont.h b/main/families/c5_c6_c61/cv2x_cont.h
+index 69ab8f1..c4bda03 100644
+--- a/main/families/c5_c6_c61/cv2x_cont.h
++++ b/main/families/c5_c6_c61/cv2x_cont.h
+@@ -189,7 +189,7 @@ static void v2c_run(unsigned gain) {
+                     v2x_put_le(h + 34, v2c_dec == 2 ? n / 2 : n, 2);
+                     h[16] = (uint8_t)(busy > 255 ? 255 : busy);
+                     h[22] = 1;
+-                    h[23] = 1;
++                    h[23] = 0x41;   /* selected + gap-free (cv2x-rs itsq::GAPFREE_FLAGS): the decoder searches only where the subframe starts */
+                     if (pc_rx.prod - (uint32_t)win > PE_RING) cut++;   /* already overwritten: don't send */
+                     else {
+                         uint32_t q0 = esp_cpu_get_cycle_count();
