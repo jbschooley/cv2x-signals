@@ -100,6 +100,27 @@ and `phonetest-20261203-211912/` (gitignored).
 - 18 BSMs (PSID 0x20; buses and a snowplow were passed) and 14 RLC segments in the same 2-sub-channel MCS 5 format,
   probably vehicles too. The decoder drops both.
 
+## Drives 2026-12-05 (phone, V2XC firmware, V2XRX D1 and V2XC rotated every 30 s)
+
+Internal board on the phone, `UsbLink.TEST_MODES` = {`V2XRX D1`, `V2XC`}, 8 drives, 81,962 records. Recordings:
+`esp32-capture/captures/phone-pulls/20261205-*` (gitignored). Decoded per capture with `sci_diag` (MMSE decoder)
+and split by the `OK V2X...` lines in `stats.csv`.
+
+| Mode | Time | Captures | SCI | TB | SPaT | MAP | SPaT/min | MAP/min |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| V2XRX D1 | 75 min | 57,803 | 9,567 | 5,301 | 4,397 | 212 | 58.8 | 2.83 |
+| V2XC | 73 min | 23,739 | 17,059 | 14,052 | 11,973 | 558 | 164.7 | 7.68 |
+
+- Gap-free capture decodes 2.8x the SPaT and 2.7x the MAP per minute over the same roads. The app now runs
+  `V2XC` by default. V2XC reported 0 overruns in every run.
+- Every stop of 20 s or more within reach of a broadcasting light decoded its SPaT. The stops with none were
+  parking spots 500-700 m from any light.
+- Orem 800 N / I-15 interchange (around 40.3118, -111.7245): 300-460 captures per pass on six drives and 5-8
+  SCIs, none from a roadside unit. Nothing there transmits C-V2X on 5915 MHz.
+- 4 of 8 drive starts (cold power-up from the phone) left the board silent: the phone opened it and sent starts
+  for up to 8 minutes, 0 bytes back. 20 of 20 software resets on the bench answered. The app now resets the
+  board through RTS after two unanswered starts (not yet seen on a hung board).
+
 ## Highway drive, 2026-12-04 (phone, combined build, modes rotated every 30 s)
 
 Internal board on the phone, `UsbLink.TEST_MODES` (default, D1, A2 D1), 63 min, 59,574 records. Recording:
