@@ -113,6 +113,9 @@ and split by the `OK V2X...` lines in `stats.csv`.
 
 - Gap-free capture decodes 2.8x the SPaT and 2.7x the MAP per minute over the same roads. The app now runs
   `V2XC` by default. V2XC reported 0 overruns in every run.
+- Retransmission combining (`HARQ=1 audit`) on two of the drives: 3 + 11 extra transport blocks on top of 2,607 +
+  4,666 (0.2%). Only 32 of 995 and 86 of 1,530 failed copies found a partner, so the pairing, not the combining,
+  limits it; why so few pair is still open.
 - Every stop of 20 s or more within reach of a broadcasting light decoded its SPaT. The stops with none were
   parking spots 500-700 m from any light.
 - Orem 800 N / I-15 interchange (around 40.3118, -111.7245): 300-460 captures per pass on six drives and 5-8
