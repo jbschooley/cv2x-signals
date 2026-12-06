@@ -2,6 +2,8 @@ package dev.local.v2xcapture;
 
 import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertTrue;
 
 import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
@@ -93,5 +95,23 @@ public class ItsqParserTest {
         text.addAll(lines.feed("junk OK V2XC gain=60 lsb=2 de".getBytes()));
         text.addAll(lines.feed("c=2 k10=30\nITSQ...END V2XC blocks=9 windows=1 stop\n".getBytes()));
         assertEquals(List.of("OK V2XC gain=60 lsb=2 dec=2 k10=30", "END V2XC blocks=9 windows=1 stop"), text);
+    }
+
+    @Test
+    public void marksOnlyV2xcWindowsGapFree() {
+        byte[] s = new byte[3 * 48];
+        int[][] flags = {{1, 0x41}, {1, 1}, {8, 8}}; // V2XC, V2XRX D1 selected, stock 2.2.7 (sets bit 3 often)
+        for (int k = 0; k < 3; k++) {
+            int o = 48 * k;
+            System.arraycopy("ITSQ".getBytes(java.nio.charset.StandardCharsets.US_ASCII), 0, s, o, 4);
+            s[o + 22] = (byte) flags[k][0];
+            s[o + 23] = (byte) flags[k][1];
+            s[o + 32] = 4; // 4 samples
+        }
+        List<ItsqParser.Record> r = new ItsqParser().feed(s);
+        assertEquals(3, r.size());
+        assertTrue(r.get(0).gapFree);
+        assertFalse(r.get(1).gapFree);
+        assertFalse(r.get(2).gapFree);
     }
 }

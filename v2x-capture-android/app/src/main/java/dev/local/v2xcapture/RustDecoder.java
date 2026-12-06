@@ -21,6 +21,7 @@ final class RustDecoder {
      * One capture's samples -> null when no transport block decodes, else a JSON array (empty when the
      * block isn't SPaT/MAP) of {"map":...} / {"spat":...} objects in the app's format. uptimeUs: the record's
      * capture time (ITSQ header), so a transmission that fails alone can be combined with its retransmission.
+     * gapFree: a V2XC window, searched only where its subframe starts (Record.gapFree).
      */
-    static native String decode(byte[] iq, int sampleRate, int foffHz, int year, long uptimeUs);
+    static native String decode(byte[] iq, int sampleRate, int foffHz, int year, long uptimeUs, boolean gapFree);
 }

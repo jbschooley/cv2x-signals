@@ -22,6 +22,7 @@ final class ItsqParser {
         final int mhz, samples, foffHz;
         final long streamOffset;
         final byte[] iq; // the samples, for decoding
+        boolean gapFree; // ESPsoup V2XC window (header bytes 22/23 = 1, 0x41; cv2x-rs itsq::GAPFREE_FLAGS)
 
         Record(long seq, long uptimeUs, int mhz, long sampleRate, int foffHz, int samples, long streamOffset, byte[] iq) {
             this.seq = seq; this.uptimeUs = uptimeUs; this.mhz = mhz; this.sampleRate = sampleRate;
@@ -46,9 +47,11 @@ final class ItsqParser {
         while (i >= 0 && i + HDR <= len) {
             int n = bb.getShort(i + 32) & 0xffff;
             if (i + HDR + n > len) break; // record not complete yet
-            out.add(new Record(bb.getInt(i + 8) & 0xffffffffL, bb.getInt(i + 12) & 0xffffffffL,
+            Record r = new Record(bb.getInt(i + 8) & 0xffffffffL, bb.getInt(i + 12) & 0xffffffffL,
                     bb.getShort(i + 20) & 0xffff, bb.getInt(i + 24) & 0xffffffffL, bb.getInt(i + 28), n, base + i,
-                    Arrays.copyOfRange(buf, i + HDR, i + HDR + n)));
+                    Arrays.copyOfRange(buf, i + HDR, i + HDR + n));
+            r.gapFree = buf[i + 22] == 1 && buf[i + 23] == 0x41;
+            out.add(r);
             end = i + HDR + n;
             i = find(end);
         }
