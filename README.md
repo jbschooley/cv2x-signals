@@ -46,3 +46,7 @@ Nothing here contains code from V2X2MAP. The receiver's `ITSQ` capture format an
 are documented from observation (`esp32-capture/capture.py`, the app's `ItsqParser`) so these
 tools can talk to his receivers. See [issue #20](https://github.com/pit711/v2x2map/issues/20)
 for the test results we shared with him.
+
+## License
+
+GPL-3.0 (see LICENSE). The ESPsoup firmware patches in esp32-capture/espsoup/ modify ESPsoup, which is GPL-3.0-or-later.
