@@ -154,7 +154,7 @@ pub fn unwrap(b: &[u8]) -> R<&[u8]> {
         p += 1;
         l0 as usize
     };
-    if p + ln != sdu.len() {
+    if p + ln > sdu.len() {
         return stop("wsmp length");
     }
     dot2(&sdu[..p + ln], p, 0)
@@ -390,10 +390,10 @@ const STATES: &[u8] = b"UDFRPgGyYf"; // MovementPhaseState 0..9
 fn spat(b: &mut Bits, year: i32, out: &mut Vec<Message>) -> R<()> {
     let ext = b.flag()?;
     let o = b.opts::<3>()?; // timeStamp, name, regional
-    if o[0] { b.cons(0, 527040)?; }
+    let root_moy = if o[0] { Some(b.cons(0, 527040)?) } else { None };
     if o[1] { b.ia5(1, 63)?; }
     for _ in 0..b.count(1, 32)? {
-        intersection_state(b, year, out)?;
+        intersection_state(b, year, root_moy, out)?;
     }
     if o[2] { b.regional_list()?; }
     if ext { b.skip_additions()?; }
@@ -407,7 +407,7 @@ fn days_to_year(y: i32) -> i64 {
     365 * (y - 1969) + leaps(y) - leaps(1969)
 }
 
-fn intersection_state(b: &mut Bits, year: i32, out: &mut Vec<Message>) -> R<()> {
+fn intersection_state(b: &mut Bits, year: i32, root_moy: Option<i64>, out: &mut Vec<Message>) -> R<()> {
     let ext = b.flag()?;
     let o = b.opts::<6>()?; // name, moy, timeStamp, enabledLanes, maneuverAssistList, regional
     if o[0] { b.ia5(1, 63)?; }
@@ -458,7 +458,7 @@ fn intersection_state(b: &mut Bits, year: i32, out: &mut Vec<Message>) -> R<()> 
     if o[4] { maneuver_assist(b)?; }
     if o[5] { b.regional_list()?; }
     if ext { b.skip_additions()?; }
-    let (Some(moy), Some(ms)) = (moy, ms) else { return Ok(()) }; // no time base: can't place the timers
+    let (Some(moy), Some(ms)) = (moy.or(root_moy), ms) else { return Ok(()) }; // no time base: can't place the timers
     let t = days_to_year(year) * 86_400_000 + moy * 60_000 + ms;
     out.push(Message::Spat(Spat { t, id, now: ((moy % 60) * 60_000 + ms) / 100, groups }));
     Ok(())
@@ -566,22 +566,24 @@ fn speed_limits(b: &mut Bits) -> R<()> {
     Ok(())
 }
 
-/// A lane given as another lane's nodes moved by (dx, dy) cm and rotated by rot (0.0125 degree units).
+/// A lane given as another lane's nodes scaled by (sx, sy), moved by (dx, dy) cm and rotated by rot (0.0125 degree units).
 struct Computed {
     reference: u32,
     dx_cm: i64,
     dy_cm: i64,
     rot: Option<u32>,
+    sx: f64,
+    sy: f64,
 }
 
-/// `pts` moved as computed-lane `c` says: rotated about the reference lane's first node, then offset. shortcut: rotation
-/// taken as clockwise (J2735 wording not checked; no received MAP uses it yet), verify if one does.
+/// `pts` moved as computed-lane `c` says: scaled, rotated about the reference lane's first node, then offset. shortcut:
+/// scale before rotation and rotation taken as clockwise (J2735 wording not checked; no received MAP uses them yet).
 fn shifted(pts: &[(f64, f64)], lat0: f64, lon0: f64, c: &Computed) -> Vec<(f64, f64)> {
     let k = 111_320.0 * libm::cos(lat0.to_radians());
     let Some(&(la0, lo0)) = pts.first() else { return Vec::new() };
     let (s, co) = c.rot.map(|r| libm::sincos(-(r as f64 * 0.0125).to_radians())).unwrap_or((0.0, 1.0));
     pts.iter().map(|&(la, lo)| {
-        let (x, y) = ((lo - lo0) * k, (la - la0) * 111_320.0); // metres from the first node
+        let (x, y) = ((lo - lo0) * k * c.sx, (la - la0) * 111_320.0 * c.sy); // metres from the first node
         let (xr, yr) = (x * co - y * s, x * s + y * co);
         let (x, y) = ((lo0 - lon0) * k + xr + c.dx_cm as f64 / 100.0, (la0 - lat0) * 111_320.0 + yr + c.dy_cm as f64 / 100.0);
         (lat0 + y / 111_320.0, lon0 + x / k)
@@ -728,11 +730,12 @@ fn computed_lane(b: &mut Bits) -> R<Computed> {
         *v = if b.bit()? == 0 { b.bits(12)? as i64 - 2047 } else { b.bits(16)? as i64 - 32767 };
     }
     let rot = if o[0] { Some(b.cons(0, 28800)? as u32) } else { None };
-    if o[1] { b.bits(12)?; }
-    if o[2] { b.bits(12)?; }
-    if o[3] { b.regional_list()?; }
+    // Scale-B12: 12-bit signed, 0 = 1:1, each step 0.05%
+    let scale = |v: u64| 1.0 + (v as i64 - 2048) as f64 / 2000.0;
+    let sx = if o[1] { scale(b.bits(12)?) } else { 1.0 };
+    let sy = if o[2] { scale(b.bits(12)?) } else { 1.0 };
     if ext { b.skip_additions()?; }
-    Ok(Computed { reference, dx_cm: off[0], dy_cm: off[1], rot })
+    Ok(Computed { reference, dx_cm: off[0], dy_cm: off[1], rot, sx, sy })
 }
 
 /// Node offsets are east (x) / north (y) in centimetres from the reference point.
@@ -818,12 +821,12 @@ mod computed_lane_tests {
         let k = 111_320.0 * libm::cos(lat0.to_radians());
         // reference lane: from the reference point 10 m north
         let reference = [(lat0, lon0), (lat0 + 10.0 / 111_320.0, lon0)];
-        let east = shifted(&reference, lat0, lon0, &Computed { reference: 1, dx_cm: 366, dy_cm: 0, rot: None });
+        let east = shifted(&reference, lat0, lon0, &Computed { reference: 1, dx_cm: 366, dy_cm: 0, rot: None, sx: 1.0, sy: 1.0 });
         for (p, q) in east.iter().zip(&reference) {
             assert!(((p.1 - q.1) * k - 3.66).abs() < 1e-6 && (p.0 - q.0).abs() < 1e-12);
         }
         // 90 degrees (7200 x 0.0125) clockwise: north becomes east
-        let turned = shifted(&reference, lat0, lon0, &Computed { reference: 1, dx_cm: 0, dy_cm: 0, rot: Some(7200) });
+        let turned = shifted(&reference, lat0, lon0, &Computed { reference: 1, dx_cm: 0, dy_cm: 0, rot: Some(7200), sx: 1.0, sy: 1.0 });
         assert!(((turned[1].1 - lon0) * k - 10.0).abs() < 1e-6 && ((turned[1].0 - lat0) * 111_320.0).abs() < 1e-6);
     }
 }
