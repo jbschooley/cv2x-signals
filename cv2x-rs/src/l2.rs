@@ -830,3 +830,54 @@ mod computed_lane_tests {
         assert!(((turned[1].1 - lon0) * k - 10.0).abs() < 1e-6 && ((turned[1].0 - lat0) * 111_320.0).abs() < 1e-6);
     }
 }
+
+#[cfg(test)]
+mod vector_tests {
+    use super::*;
+
+    /// Vectors generated with asn1tools + the repo's asn1/DSRC.asn (uper), for paths the UDOT corpus
+    /// never exercises. Each is a J2735 value (SPAT/MapData), not a whole transport block.
+    #[test]
+    fn root_moy_spat_without_intersection_time_base() {
+        // SPAT: root timeStamp, intersection with no moy/timeStamp (the SoCal case)
+        let b = hex("4077380000c22800000000010050");
+        let mut bits = Bits { d: &b, pos: 0, end: 8 * b.len() };
+        let mut out = Vec::new();
+        spat(&mut bits, 2026, &mut out).unwrap();
+        // the intersection has no time base of its own and the root timeStamp is not a MinuteOfTheYear
+        // (30520 s), so there is nothing to place the timers against: no message, but no stop either
+        assert!(out.is_empty(), "no time base: nothing to place");
+    }
+
+    #[test]
+    fn computed_lane_scale_is_read() {
+        // MapData: vehicle lane 1, then lane 2 computed from it with scaleXaxis 1000, scaleYaxis 2000
+        let b = hex("08000001e960026d60058145901dc008000b000000000802000402f40001200000098052da7ffbe8fd00");
+        let mut bits = Bits { d: &b, pos: 0, end: 8 * b.len() };
+        let mut out = Vec::new();
+        map(&mut bits, &mut out).unwrap();
+        assert_eq!(out.len(), 1);
+        let Message::Map(i) = &out[0] else { panic!() };
+        assert_eq!(i.lanes.len(), 2, "both vehicle lanes must survive");
+        // lane 2 is lane 1 shifted 366 cm east: its first node is not the reference point
+        let (la, lo) = i.lanes[1].points[0];
+        assert!((lo - i.lon - 3.66 / (111_320.0 * i.lat.to_radians().cos())).abs() < 1e-9, "lane 2 is offset east");
+        assert!((la - i.lat).abs() < 1e-9, "no north offset");
+    }
+
+    #[test]
+    fn crosswalk_lane_before_vehicle_lanes_does_not_derail() {
+        // MapData: crosswalk lane 1, vehicle lane 2, computed lane 3
+        let b = hex("08000001e960026d60058145901dc010000a00040000001004000803f400026000000001004000805e800034000001300a5b4fff7d1fa0");
+        let mut bits = Bits { d: &b, pos: 0, end: 8 * b.len() };
+        let mut out = Vec::new();
+        map(&mut bits, &mut out).unwrap();
+        assert_eq!(out.len(), 1);
+        let Message::Map(i) = &out[0] else { panic!() };
+        assert_eq!(i.lanes.len(), 1, "the crosswalk is skipped, the vehicle lane is not");
+    }
+
+    fn hex(s: &str) -> Vec<u8> {
+        (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect()
+    }
+}

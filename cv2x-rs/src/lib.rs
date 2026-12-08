@@ -191,5 +191,9 @@ mod harq_tests {
         let first = (1i64 << 32) - 2_000;
         assert!(c.pair(copy((first + 3_000) & 0xffff_ffff, 1, 3, 3368)).is_none()); // = 1000 on the wrapped clock
         assert!(c.pair(copy(first, 0, 3, 3368)).is_some());
+        // SFgap 0 means the PSSCH is in the same subframe: there is no retransmission to pair with
+        let mut c = HarqCache::default();
+        assert!(c.pair(copy(2_000_000, 0, 0, 3368)).is_none());
+        assert!(c.pair(copy(2_001_000, 1, 0, 3368)).is_none(), "gap 0 is not a retransmission");
     }
 }
