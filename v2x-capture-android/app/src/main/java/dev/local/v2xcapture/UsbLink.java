@@ -144,10 +144,22 @@ final class UsbLink extends Thread {
                     // of 8 drive starts, 2026-12-05) and only a power cycle helped. RTS resets the chip in the USB
                     // hardware, as esptool does; it re-enumerates and MainActivity reconnects on the attach.
                     if (total == 0 && comm >= 0 && ++unanswered > 2) {
+                        // The reset re-enumerates the board, which ends this connection: onEnd() restarts the link
+                        // (MainActivity usbRetry). Breaking here instead left the session dead for the whole drive
+                        // (3 of 9 starts, 2026-12-08).
                         sink.onState("no answer from the board: resetting it");
                         conn.controlTransfer(0x21, 0x22, 0x02, comm, null, 0, 1000); // DTR off, RTS on: reset
                         try { Thread.sleep(100); } catch (InterruptedException ignored) { }
                         conn.controlTransfer(0x21, 0x22, 0x00, comm, null, 0, 1000); // release: boot normally
+                        break;
+                    }
+                    // A board that answers but never lets the gate fire (bursts=0, 2026-12-08 20:43) has to be
+                    // reset too: retries alone keep it wedged for the rest of the drive.
+                    if (total > 0 && ++unanswered > 6) {
+                        sink.onState("no records from the board: resetting it");
+                        conn.controlTransfer(0x21, 0x22, 0x02, comm, null, 0, 1000);
+                        try { Thread.sleep(100); } catch (InterruptedException ignored) { }
+                        conn.controlTransfer(0x21, 0x22, 0x00, comm, null, 0, 1000);
                         break;
                     }
                     write(conn, out, startCommand(mode));
