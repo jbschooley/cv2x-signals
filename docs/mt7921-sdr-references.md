@@ -1,5 +1,27 @@
 # MT7921 / MT7961 SDR and firmware references
 
+## Burst peak-picking, Phase 2 decoder fixes, and paired drives, 2026-12-09
+
+After `f4150b9` (13-symbol CP burst peak-picking in [screener.rs](../cv2x-rs/src/screener.rs))
+and `1e361f3` (direct `iq_cs16` without 4-bit clipping, multi-SCI search per
+1 ms subframe in [phy.rs](../cv2x-rs/src/phy.rs), HARQ soft-combining in
+[drive_compact.rs](../cv2x-rs/examples/drive_compact.rs), and stateful RLC UM
+5-bit SN split-message reassembly + multi-SDU unwrap in [l2.rs](../cv2x-rs/src/l2.rs)
+and [jni](../cv2x-rs/jni/src/lib.rs)):
+
+- **Live single-core throughput (`03-lna5-d2.cs16`, 10.00 s at 40 MS/s, `--gain 5,8,2`):**
+  - Phase 1 (4-bit nibble, single-SCI): `352` bursts, `282` SCI, `169` TBs (`141` SPaT) in `9,735 ms` (1 worker) / `2,347 ms` (4 workers); `archive` shrank to `86 MiB`.
+  - Phase 2 (direct `cs16`, multi-SCI, HARQ, RLC): `352` bursts, `289` SCI, **`184` TBs** (`7` HARQ, `1` RLC reassembly; **`149` SPaT** = `147` at `6436`, `2` at `6461`) in **`8,943 ms`** (1 worker, `1.12×` real time) / **`2,379 ms`** (4 workers, `4.20×` real time).
+- **Archive footprint on road drives:** Running the 13-symbol burst screener live saved **`2.19 GiB`** (`9,184` bursts across `15m22s`, `0` host ring overruns, `ring_peak_mb=3.2–4.8/256`) vs **`60.53 GiB`** (`253,871` windows across ~`20m` under the earlier 5-symbol 0.5 ms-stepped archiver).
+
+| Paired road drive (`5915 MHz`, `40 MS/s`, `--gain 5,8,2`) | C5 TBs (`V2XRX`, `HARQ=1`) | Stick TBs (`direct + HARQ`) | C5 SPaT / MAP | Stick SPaT / MAP | Stick RLC reasm / Multi-SCI | Intersections C5 / Stick (SPaT · MAP) |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| [Drive 1](../esp32-capture/captures/paired-drive-40-lna5d2-20261210T020134Z.ByyidE/) (~20m, `replay --dedup` `42,099/253,871`) | `3,916` | **`9,737`** (`9,202 + 535`) | `3,299 / 186` | **`7,547 / 473`** (`2.29× / 2.54×`) | `38 / 64` | `17 / 16` · `16 / 13` |
+| [Drive 2](../esp32-capture/captures/paired-drive-40-lna5d2-bursts-20261210T024932Z.N1iC7U/) (15m22s live burst screener, `9,184` bursts) | `1,192` | **`3,383`** (`3,310 + 73`) | `887 / 50` | **`2,589 / 107`** (`2.92× / 2.14×`) | `14 / 2` | `15 / 12` · `12 / 6` |
+
+- **What each fix unlocked in road data:** Across both drives, HARQ soft-combining recovered **`608` extra transport blocks** (`535` + `73`), multi-SCI search caught **`66` additional overlapping transmissions**, and stateful RLC reassembly unlocked **`52` split PDCP SDUs** including segmented intersection MAPs (`6328`, `6461`) that were previously dropped.
+- **Remaining gap vs C5:** Peak road volume now beats the rate-limited C5 `2.3–2.9×` on SPaT and `2.1–2.5×` on MAP (`003` decoded `83.7%` and `004` `77.1%` of detected SCIs in Drive 2), while weak/shadowed intersections (`6436` in Drive 1: `194` vs `338` SPaT, `0` vs `2` MAP; `6301`/`6155` at the start of Drive 2 during `001–002`: `1` vs `92` SPaT) confirm that chassis/orientation shielding and front-end SNR still govern fringe coverage.
+
 ## Manual LNA 5 gain sweep, 2026-12-09
 
 Five consecutive 10-second stick segments at 5915 MHz and 40 MS/s, paired with
