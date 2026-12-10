@@ -35,3 +35,6 @@ captures/
 /esp32-backup/
 # ESP-IDF install, ESPsoup checkout and firmware build trees (large, local)
 /toolchain/
+
+# Separate fork checkout (jbschooley/BirriaSDR)
+/mt7921-gate/birriasdr/

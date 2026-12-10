@@ -1,0 +1,482 @@
+#!/usr/bin/env python3
+"""Start a paired MT7921 + ESP32-C5 V2X drive capture in the background."""
+
+import argparse
+from datetime import datetime, timezone
+import os
+from pathlib import Path
+import re
+import secrets
+import shutil
+import string
+import subprocess
+import sys
+import time
+
+ACTIVE_LINK = Path("/private/tmp/v2x-active-40-drive")
+RECORD_STICK = Path("/Users/jacob/Projects/v2x/esp32-capture/record-stick.py")
+RECORD_COMPACT = Path("/Users/jacob/Projects/v2x/esp32-capture/record-compact")
+CAPTURE_PY = Path("/Users/jacob/Projects/v2x/esp32-capture/capture.py")
+BURST_RX = Path("/Users/jacob/Projects/v2x/mt7921-gate/birriasdr/build/mt7921_burst_rx")
+DRIVE_COMPACT = Path("/Users/jacob/Projects/v2x/cv2x-rs/target/release/examples/drive_compact")
+DEFAULT_OUT_ROOT = "/Users/jacob/Projects/v2x/esp32-capture/captures"
+
+GATE_SUPERVISOR_CODE = r"""
+from datetime import datetime, timezone
+import os
+from pathlib import Path
+import signal
+import subprocess
+import sys
+
+run_dir = Path(sys.argv[1])
+burst_rx = sys.argv[2]
+rate = sys.argv[3]
+gain = sys.argv[4]
+gate_mode = sys.argv[5]
+thresh = sys.argv[6]
+cp_thresh = sys.argv[7]
+
+pid_path = run_dir / "birria.pid"
+pid_path.write_text(f"{os.getpid()}\n")
+
+child = None
+stopping = False
+
+def on_signal(*_):
+    global stopping
+    stopping = True
+    if child is not None and child.poll() is None:
+        child.terminate()
+
+signal.signal(signal.SIGINT, on_signal)
+signal.signal(signal.SIGTERM, on_signal)
+
+log_path = run_dir / "mt7921-001.log"
+out_prefix = run_dir / "mt7921-001"
+cmd = [
+    burst_rx,
+    "--frequency", "5915000000",
+    "--rate", rate,
+    "--gain", gain,
+    "--gate-mode", gate_mode,
+    "--thresh", thresh,
+    "--cp-thresh", cp_thresh,
+    "--out", str(out_prefix),
+]
+
+with log_path.open("w", encoding="utf-8") as log:
+    start_iso = datetime.now(timezone.utc).isoformat()
+    log.write(
+        f"start_utc={start_iso} sample_rate={rate} frequency=5915000000 "
+        f"gate_mode={gate_mode} thresh={thresh} cp_thresh={cp_thresh} gain={gain}\n"
+    )
+    log.flush()
+    if stopping:
+        log.write(f"end_utc={datetime.now(timezone.utc).isoformat()} exit_status=0\n")
+        sys.exit(0)
+    child = subprocess.Popen(
+        cmd,
+        stdout=log,
+        stderr=subprocess.STDOUT,
+        stdin=subprocess.DEVNULL,
+    )
+    if stopping and child.poll() is None:
+        child.terminate()
+    status = child.wait()
+    end_iso = datetime.now(timezone.utc).isoformat()
+    log.write(f"end_utc={end_iso} exit_status={status}\n")
+    log.flush()
+sys.exit(status)
+"""
+
+
+def read_pid(pid_file: Path) -> int | None:
+    """Return integer PID from pid_file, or None if missing/invalid."""
+    if not pid_file.is_file():
+        return None
+    text = pid_file.read_text(encoding="utf-8", errors="replace").strip()
+    if not text:
+        return None
+    try:
+        pid = int(text.splitlines()[0].strip())
+    except ValueError:
+        return None
+    return pid if pid > 0 else None
+
+
+def is_pid_alive(pid: int) -> bool:
+    """Check whether a process with the given PID exists and is not a zombie."""
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    proc = subprocess.run(
+        ["ps", "-o", "stat=", "-p", str(pid)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode == 0 and proc.stdout.strip().startswith("Z"):
+        return False
+    return True
+
+
+def check_not_already_running() -> None:
+    """Refuse to start if the active drive file points to a live capture."""
+    if not ACTIVE_LINK.exists():
+        return
+    raw = ACTIVE_LINK.read_text(encoding="utf-8", errors="replace").strip()
+    if not raw:
+        return
+    active_dir = Path(raw)
+    if not active_dir.is_dir():
+        return
+    live: list[tuple[str, int]] = []
+    for name in ("birria.pid", "c5.pid"):
+        pid = read_pid(active_dir / name)
+        if pid is not None and is_pid_alive(pid):
+            live.append((name, pid))
+    if live:
+        details = ", ".join(f"{name}={pid}" for name, pid in live)
+        sys.exit(
+            f"Active drive capture already running in {active_dir} ({details}). "
+            "Run drive-stop first."
+        )
+
+
+def verify_mt7921_present() -> str:
+    """Verify an RX-capable MT7921 device is visible via mt7921_burst_rx --list."""
+    if not BURST_RX.is_file():
+        sys.exit(f"Missing binary: {BURST_RX} (build birriasdr first)")
+    proc = subprocess.run(
+        [str(BURST_RX), "--list"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    lines = [ln.strip() for ln in proc.stdout.splitlines() if ln.strip()]
+    if proc.returncode != 0 or not any("RX implemented" in ln for ln in lines):
+        msg = proc.stderr.strip() or proc.stdout.strip() or "no RX-capable MT7921 device found"
+        sys.exit(f"MT7921 check failed: {msg}")
+    return "\n".join(lines)
+
+
+def resolve_compact_producer() -> Path:
+    """Resolve the MT7921 pipe producer binary in priority order."""
+    candidates: list[str] = []
+    env_bin = os.environ.get("BIRRIA_RX_PIPE")
+    if env_bin:
+        candidates.append(env_bin)
+    which_bin = shutil.which("mt7921_rx")
+    if which_bin:
+        candidates.append(which_bin)
+    candidates.extend([
+        "/Users/jacob/Projects/v2x/mt7921-gate/birriasdr/build/mt7921_rx",
+        "/private/tmp/v2x-birria.Mv8JWL/mt7921_rx",
+        "/private/tmp/v2x-birria.Mv8JWL/build/mt7921_rx",
+    ])
+    for cand in candidates:
+        p = Path(cand)
+        if p.is_file() and os.access(p, os.X_OK):
+            return p
+    checked = ", ".join(candidates)
+    sys.exit(f"Could not find executable mt7921_rx producer binary (checked: {checked})")
+
+
+def parse_usb_serial_map() -> dict[str, dict[str, str]]:
+    """Map /dev/cu.usbmodem* paths to USB device metadata via ioreg -p IOUSB -w0 -l."""
+    proc = subprocess.run(
+        ["ioreg", "-p", "IOUSB", "-w0", "-l"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        return {}
+    port_info: dict[str, dict[str, str]] = {}
+    device_stack: list[tuple[int, dict[str, str]]] = []
+    for line in proc.stdout.splitlines():
+        indent = len(line) - len(line.lstrip(" |+"))
+        while device_stack and indent <= device_stack[-1][0]:
+            device_stack.pop()
+        if "+-o " in line and "<class IOUSBHostDevice" in line:
+            name_part = line.split("+-o ", 1)[1].split("<class ", 1)[0].strip()
+            device_stack.append((indent, {"node": name_part}))
+            continue
+        if not device_stack:
+            continue
+        cur = device_stack[-1][1]
+        for key in ("USB Vendor Name", "USB Product Name", "kUSBVendorString", "kUSBProductString"):
+            m = re.search(rf'"{re.escape(key)}"\s*=\s*"([^"]*)"', line)
+            if m:
+                cur[key] = m.group(1)
+        for key in ("idVendor", "idProduct"):
+            m = re.search(rf'"{key}"\s*=\s*(\d+)', line)
+            if m:
+                cur[key] = m.group(1)
+        m_port = re.search(r'"IOCalloutDevice"\s*=\s*"(/dev/cu\.usbmodem[^"]*)"', line)
+        if m_port:
+            port_info[m_port.group(1)] = dict(cur)
+    return port_info
+
+
+def is_espressif_meta(meta: dict[str, str]) -> bool:
+    """Return True if ioreg metadata looks like an Espressif / ESP32 USB device."""
+    if meta.get("idVendor") == "12346":  # 0x303a Espressif
+        return True
+    blob = " ".join(meta.values()).lower()
+    return any(tok in blob for tok in ("espressif", "esp32", "usb jtag"))
+
+
+def detect_c5_port(explicit_port: str | None) -> tuple[str | None, str]:
+    """Select the ESP32-C5 serial port and return (port_path_or_None, description)."""
+    if explicit_port:
+        if not Path(explicit_port).exists():
+            sys.exit(f"Specified --c5-port does not exist: {explicit_port}")
+        return explicit_port, f"explicit ({explicit_port})"
+
+    ports = sorted(str(p) for p in Path("/dev").glob("cu.usbmodem*"))
+    if not ports:
+        return None, "none found"
+    if len(ports) == 1:
+        meta = parse_usb_serial_map().get(ports[0], {})
+        desc = meta.get("USB Product Name") or meta.get("USB Vendor Name") or "single /dev/cu.usbmodem* port"
+        return ports[0], f"{ports[0]} ({desc})"
+
+    usb_map = parse_usb_serial_map()
+    esp_ports = [p for p in ports if is_espressif_meta(usb_map.get(p, {}))]
+    if len(esp_ports) == 1:
+        meta = usb_map.get(esp_ports[0], {})
+        desc = meta.get("USB Product Name") or meta.get("USB Vendor Name") or "Espressif USB"
+        return esp_ports[0], f"{esp_ports[0]} (auto-picked via ioreg: {desc})"
+
+    lines = ["Multiple /dev/cu.usbmodem* ports detected and could not uniquely pick ESP32-C5:"]
+    for p in ports:
+        meta = usb_map.get(p, {})
+        summary = ", ".join(f"{k}={v}" for k, v in sorted(meta.items()) if k != "node") or "no ioreg USB metadata"
+        lines.append(f"  {p}: {summary}")
+    lines.append("Pass --c5-port <port> or --no-c5.")
+    sys.exit("\n".join(lines))
+
+
+def make_run_dir(out_root: Path, mode: str, rate: int, name: str | None) -> Path:
+    """Create a unique capture directory under out_root."""
+    out_root.mkdir(parents=True, exist_ok=True)
+    ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    rate_m = f"{rate // 1_000_000}m"
+    parts = ["paired-drive", mode, rate_m]
+    if name:
+        clean = name.strip()
+        if not clean or "/" in clean or "\\" in clean or ".." in clean:
+            sys.exit(f"Invalid --name tag: {name!r}")
+        parts.append(clean)
+    parts.append(ts)
+    prefix = "-".join(parts)
+    alphabet = string.ascii_letters + string.digits
+    for _ in range(32):
+        rand6 = "".join(secrets.choice(alphabet) for _ in range(6))
+        cand = out_root / f"{prefix}.{rand6}"
+        try:
+            cand.mkdir(mode=0o700, parents=False, exist_ok=False)
+            return cand.resolve()
+        except FileExistsError:
+            continue
+    sys.exit("Failed to allocate unique capture directory")
+
+
+def read_head_lines(path: Path, max_lines: int = 5) -> list[str]:
+    """Return up to max_lines from path if it exists."""
+    if not path.is_file():
+        return []
+    lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    return lines[:max_lines]
+
+
+def cleanup_failed_start(procs: list[subprocess.Popen[bytes] | subprocess.Popen[str]]) -> None:
+    """Terminate any child processes launched during a failed startup."""
+    for p in procs:
+        if p.poll() is None:
+            p.terminate()
+    deadline = time.monotonic() + 3.0
+    for p in procs:
+        rem = max(0.0, deadline - time.monotonic())
+        try:
+            p.wait(timeout=rem)
+        except subprocess.TimeoutExpired:
+            p.kill()
+
+
+def parse_args() -> argparse.Namespace:
+    ap = argparse.ArgumentParser(description="Start paired MT7921 + ESP32-C5 drive capture.")
+    ap.add_argument(
+        "--mode",
+        choices=["compact", "gate1", "gate2", "gate3"],
+        default="compact",
+        help="Capture mode (default: compact)",
+    )
+    ap.add_argument(
+        "--rate",
+        type=int,
+        choices=[20000000, 40000000],
+        default=None,
+        help="Sample rate in SPS (default: 40000000 for compact/gate1, 20000000 for gate2/gate3)",
+    )
+    ap.add_argument("--gain", default="5,8,2", help="MT7921 manual gain LNA,LPF,DIG or 'default' (default: 5,8,2)")
+    ap.add_argument("--thresh", type=int, default=21, help="Gate Q4 threshold for gate* modes (default: 21)")
+    ap.add_argument("--cp-thresh", type=int, default=0, help="Gate3 CP Q8 threshold (default: 0)")
+    ap.add_argument("--c5-port", default=None, help="Explicit ESP32-C5 serial port (default: auto-detect)")
+    ap.add_argument("--no-c5", action="store_true", help="Do not start ESP32-C5 capture")
+    ap.add_argument("--name", default=None, help="Optional run directory tag")
+    ap.add_argument("--out-root", default=DEFAULT_OUT_ROOT, help=f"Captures root directory (default: {DEFAULT_OUT_ROOT})")
+    return ap.parse_args()
+
+
+def main() -> int:
+    args = parse_args()
+    rate = args.rate
+    if rate is None:
+        rate = 40_000_000 if args.mode in ("compact", "gate1") else 20_000_000
+    if args.mode in ("gate2", "gate3") and rate != 20_000_000:
+        sys.exit(f"--mode {args.mode} requires --rate 20000000 (got {rate})")
+
+    check_not_already_running()
+    mt_list_out = verify_mt7921_present()
+
+    producer_bin: Path | None = None
+    if args.mode == "compact":
+        if not DRIVE_COMPACT.is_file():
+            sys.exit(f"Missing compact archiver binary: {DRIVE_COMPACT}")
+        if not RECORD_STICK.is_file() or not RECORD_COMPACT.is_file():
+            sys.exit(f"Missing compact helper scripts under {RECORD_STICK.parent}")
+        producer_bin = resolve_compact_producer()
+
+    c5_port: str | None = None
+    c5_desc = "disabled (--no-c5)"
+    if not args.no_c5:
+        if not CAPTURE_PY.is_file():
+            sys.exit(f"Missing C5 recorder script: {CAPTURE_PY}")
+        c5_port, c5_desc = detect_c5_port(args.c5_port)
+
+    run_dir = make_run_dir(Path(args.out_root), args.mode, rate, args.name)
+    ACTIVE_LINK.write_text(f"{run_dir}\n", encoding="utf-8")
+
+    caffeinate = shutil.which("caffeinate") or "caffeinate"
+    sup_env = os.environ.copy()
+    sup_env["PYTHONUNBUFFERED"] = "1"
+
+    launched: list[subprocess.Popen[bytes] | subprocess.Popen[str]] = []
+    sup_log_path = run_dir / "birria-supervisor.log"
+    sup_log = sup_log_path.open("w", encoding="utf-8")
+
+    if args.mode == "compact":
+        assert producer_bin is not None
+        sup_env["BIRRIA_RX_PIPE"] = str(producer_bin)
+        birria_cmd = [
+            caffeinate, "-i", sys.executable, str(RECORD_STICK),
+            str(RECORD_COMPACT), str(run_dir), str(rate),
+            "--gain", args.gain, "--recover",
+        ]
+    else:
+        gate_mode = args.mode[-1]
+        birria_cmd = [
+            caffeinate, "-i", sys.executable, "-c", GATE_SUPERVISOR_CODE,
+            str(run_dir), str(BURST_RX), str(rate), args.gain,
+            gate_mode, str(args.thresh), str(args.cp_thresh),
+        ]
+
+    birria_proc = subprocess.Popen(
+        birria_cmd,
+        stdin=subprocess.DEVNULL,
+        stdout=sup_log,
+        stderr=subprocess.STDOUT,
+        start_new_session=True,
+        env=sup_env,
+    )
+    launched.append(birria_proc)
+    sup_log.close()
+
+    c5_proc: subprocess.Popen[bytes] | None = None
+    c5_log_path = run_dir / "c5.log"
+    if c5_port is not None:
+        (run_dir / "c5-start-utc.txt").write_text(
+            datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ\n"),
+            encoding="utf-8",
+        )
+        c5_out_dir = run_dir / "c5"
+        c5_out_dir.mkdir(exist_ok=True)
+        c5_log = c5_log_path.open("w", encoding="utf-8")
+        c5_cmd = [
+            caffeinate, "-i", sys.executable, str(CAPTURE_PY),
+            "--port", c5_port, "--out", str(c5_out_dir),
+        ]
+        c5_proc = subprocess.Popen(
+            c5_cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=c5_log,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+            env=sup_env,
+        )
+        launched.append(c5_proc)
+        c5_log.close()
+        (run_dir / "c5.pid").write_text(f"{c5_proc.pid}\n", encoding="utf-8")
+
+    time.sleep(2.5)
+
+    failures: list[str] = []
+    birria_pid = read_pid(run_dir / "birria.pid")
+    if birria_proc.poll() is not None:
+        failures.append(f"MT7921 supervisor exited early (code={birria_proc.returncode})")
+    elif birria_pid is None or not is_pid_alive(birria_pid):
+        failures.append(f"MT7921 PID missing or not alive in {run_dir / 'birria.pid'}")
+
+    c5_pid = read_pid(run_dir / "c5.pid") if c5_proc is not None else None
+    if c5_proc is not None:
+        if c5_proc.poll() is not None:
+            failures.append(f"ESP32-C5 capture exited early (code={c5_proc.returncode})")
+        elif c5_pid is None or not is_pid_alive(c5_pid):
+            failures.append(f"ESP32-C5 PID missing or not alive in {run_dir / 'c5.pid'}")
+
+    if failures:
+        cleanup_failed_start(launched)
+        print("Capture startup failed:", file=sys.stderr)
+        for f in failures:
+            print(f"  - {f}", file=sys.stderr)
+        for log_file in (sup_log_path, run_dir / "mt7921-001.log", c5_log_path):
+            if log_file.is_file():
+                content = log_file.read_text(encoding="utf-8", errors="replace").strip()
+                if content:
+                    print(f"\n--- {log_file.name} ---", file=sys.stderr)
+                    print(content, file=sys.stderr)
+        return 1
+
+    print(f"Started drive capture: {run_dir}")
+    print(f"Active link: {ACTIVE_LINK} -> {run_dir}")
+    print(f"MT7921 device: {mt_list_out}")
+    if args.mode == "compact":
+        print(f"MT7921 mode: compact rate={rate} gain={args.gain} producer={producer_bin} birria.pid={birria_pid}")
+    else:
+        print(
+            f"MT7921 mode: {args.mode} rate={rate} gain={args.gain} "
+            f"thresh={args.thresh} cp_thresh={args.cp_thresh} birria.pid={birria_pid}"
+        )
+    print(f"ESP32-C5: {c5_desc}" + (f" c5.pid={c5_pid}" if c5_pid is not None else ""))
+
+    for label, path in (
+        ("birria-supervisor.log", sup_log_path),
+        ("mt7921-001.log", run_dir / "mt7921-001.log"),
+        ("c5.log", c5_log_path),
+    ):
+        head = read_head_lines(path, 5)
+        if head:
+            print(f"[{label}]")
+            for ln in head:
+                print(f"  {ln}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

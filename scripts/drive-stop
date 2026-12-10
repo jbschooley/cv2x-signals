@@ -1,0 +1,215 @@
+#!/usr/bin/env python3
+"""Stop an active paired MT7921 + ESP32-C5 drive capture and summarize outputs."""
+
+import argparse
+import os
+from pathlib import Path
+import re
+import signal
+import subprocess
+import sys
+import time
+
+ACTIVE_LINK = Path("/private/tmp/v2x-active-40-drive")
+
+
+def resolve_run_dir(arg_dir: str | None) -> Path:
+    """Resolve run_dir from CLI argument or the active drive marker file."""
+    if arg_dir:
+        run_dir = Path(arg_dir).expanduser().resolve()
+    else:
+        if not ACTIVE_LINK.is_file():
+            sys.exit(f"No active drive pointer found at {ACTIVE_LINK}; pass run_dir explicitly.")
+        raw = ACTIVE_LINK.read_text(encoding="utf-8", errors="replace").strip()
+        if not raw:
+            sys.exit(f"Active drive pointer {ACTIVE_LINK} is empty; pass run_dir explicitly.")
+        run_dir = Path(raw).expanduser().resolve()
+    if not run_dir.is_dir():
+        sys.exit(f"Run directory does not exist: {run_dir}")
+    return run_dir
+
+
+def read_pid(pid_file: Path) -> int | None:
+    """Parse positive integer PID from pid_file, or None if missing/invalid."""
+    if not pid_file.is_file():
+        return None
+    text = pid_file.read_text(encoding="utf-8", errors="replace").strip()
+    if not text:
+        return None
+    try:
+        pid = int(text.splitlines()[0].strip())
+    except ValueError:
+        return None
+    return pid if pid > 0 else None
+
+
+def is_alive(pid: int) -> bool:
+    """Check whether PID exists and is not a terminated zombie."""
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    proc = subprocess.run(
+        ["ps", "-o", "stat=", "-p", str(pid)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode == 0:
+        stat = proc.stdout.strip()
+        if stat.startswith("Z"):
+            return False
+    return True
+
+
+def stop_pids(targets: list[tuple[str, int]], timeout_s: float = 10.0) -> dict[str, str]:
+    """Send SIGTERM, wait up to timeout_s, and SIGKILL survivors."""
+    status: dict[str, str] = {}
+    live: list[tuple[str, int]] = []
+    for label, pid in targets:
+        if not is_alive(pid):
+            status[label] = f"pid {pid} already stopped"
+            continue
+        try:
+            os.kill(pid, signal.SIGTERM)
+            live.append((label, pid))
+        except ProcessLookupError:
+            status[label] = f"pid {pid} already stopped"
+
+    deadline = time.monotonic() + timeout_s
+    while live and time.monotonic() < deadline:
+        still_live: list[tuple[str, int]] = []
+        for label, pid in live:
+            if is_alive(pid):
+                still_live.append((label, pid))
+            else:
+                status[label] = f"pid {pid} stopped cleanly (SIGTERM)"
+        live = still_live
+        if live:
+            time.sleep(0.2)
+
+    for label, pid in live:
+        if is_alive(pid):
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                status[label] = f"pid {pid} stopped cleanly (SIGTERM)"
+                continue
+            kill_deadline = time.monotonic() + 1.0
+            while is_alive(pid) and time.monotonic() < kill_deadline:
+                time.sleep(0.1)
+            status[label] = f"pid {pid} killed (SIGKILL after {timeout_s:.0f}s timeout)"
+        else:
+            status[label] = f"pid {pid} stopped cleanly (SIGTERM)"
+    return status
+
+
+def count_windows(win_csv: Path) -> int:
+    """Count burst windows (rows - 1 header) in a .windows.csv file."""
+    if not win_csv.is_file():
+        return 0
+    rows = 0
+    with win_csv.open("r", encoding="utf-8", errors="replace") as fp:
+        for line in fp:
+            if line.strip():
+                rows += 1
+    return max(0, rows - 1)
+
+
+def fmt_size(num_bytes: int) -> str:
+    """Format byte size cleanly."""
+    if num_bytes >= 1024 * 1024:
+        return f"{num_bytes / (1024 * 1024):.2f} MiB ({num_bytes:,} B)"
+    if num_bytes >= 1024:
+        return f"{num_bytes / 1024:.1f} KiB ({num_bytes:,} B)"
+    return f"{num_bytes} B"
+
+
+def tail_lines(path: Path, n: int = 5) -> list[str]:
+    """Return last n non-empty lines of a log file."""
+    if not path.is_file():
+        return []
+    lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    return lines[-n:]
+
+
+def parse_args() -> argparse.Namespace:
+    ap = argparse.ArgumentParser(description="Stop active paired MT7921 + ESP32-C5 drive capture.")
+    ap.add_argument(
+        "run_dir",
+        nargs="?",
+        default=None,
+        help=f"Capture run directory (default: path in {ACTIVE_LINK})",
+    )
+    return ap.parse_args()
+
+
+def main() -> int:
+    args = parse_args()
+    run_dir = resolve_run_dir(args.run_dir)
+
+    targets: list[tuple[str, int]] = []
+    missing: list[str] = []
+    for name in ("birria.pid", "c5.pid"):
+        pid = read_pid(run_dir / name)
+        if pid is not None:
+            targets.append((name, pid))
+        elif (run_dir / name).exists():
+            missing.append(f"{name} (invalid/empty)")
+
+    stop_status = stop_pids(targets, timeout_s=10.0) if targets else {}
+
+    print(f"Run directory: {run_dir}")
+    if stop_status:
+        for name, msg in stop_status.items():
+            print(f"  {name}: {msg}")
+    elif missing:
+        for m in missing:
+            print(f"  {m}")
+    else:
+        print("  No birria.pid or c5.pid found.")
+
+    cs16_files = sorted(run_dir.glob("mt7921-*.cs16"))
+    print("\nMT7921 segments:")
+    if not cs16_files:
+        print("  (none)")
+    else:
+        total_bytes = 0
+        total_windows = 0
+        for cs16 in cs16_files:
+            sz = cs16.stat().st_size
+            win_path = Path(f"{cs16}.windows.csv")
+            wins = count_windows(win_path)
+            total_bytes += sz
+            total_windows += wins
+            win_note = f"{wins:,} windows" if win_path.is_file() else "no .windows.csv"
+            print(f"  {cs16.name}: {fmt_size(sz)}, {win_note}")
+        print(f"  Total: {fmt_size(total_bytes)}, {total_windows:,} burst windows")
+
+    c5_bins = sorted((run_dir / "c5").rglob("raw.bin")) if (run_dir / "c5").is_dir() else []
+    print("\nESP32-C5 raw.bin:")
+    if not c5_bins:
+        print("  (none)")
+    else:
+        for rb in c5_bins:
+            rel = rb.relative_to(run_dir)
+            print(f"  {rel}: {fmt_size(rb.stat().st_size)}")
+
+    seg_logs = sorted(
+        p for p in run_dir.glob("mt7921-*.log")
+        if re.fullmatch(r"mt7921-\d+\.log", p.name)
+    )
+    for log_path in [*seg_logs, run_dir / "c5.log"]:
+        lines = tail_lines(log_path, 5)
+        if lines:
+            print(f"\nLast {len(lines)} lines of {log_path.name}:")
+            for ln in lines:
+                print(f"  {ln}")
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,328 @@
+#!/usr/bin/env python3
+"""Run live MT7921 hardware smoke checks across gate modes, bands, and legacy RX."""
+
+import argparse
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+import time
+
+BURST_RX = Path("/Users/jacob/Projects/v2x/mt7921-gate/birriasdr/build/mt7921_burst_rx")
+BIRRIA_RX = Path("/Users/jacob/Projects/v2x/mt7921-gate/birriasdr/build/birria_rx")
+
+
+def list_devices() -> list[tuple[int | None, int | None, str]]:
+    """List RX-capable MT7921 devices via mt7921_burst_rx --list."""
+    if not BURST_RX.is_file():
+        sys.exit(f"Missing binary: {BURST_RX}")
+    proc = subprocess.run([str(BURST_RX), "--list"], capture_output=True, text=True, check=False)
+    lines = [ln.strip() for ln in proc.stdout.splitlines() if ln.strip()]
+    if proc.returncode != 0 or not any("RX implemented" in ln for ln in lines):
+        detail = proc.stderr.strip() or proc.stdout.strip() or "no RX-capable MT7921 device detected"
+        sys.exit(f"MT7921 device check failed: {detail}")
+    found: list[tuple[int | None, int | None, str]] = []
+    for ln in lines:
+        print(f"Device: {ln}")
+        m = re.search(r"\b([0-9a-fA-F]{4}):([0-9a-fA-F]{4})\b", ln)
+        if m:
+            found.append((int(m.group(1), 16), int(m.group(2), 16), ln))
+        else:
+            found.append((None, None, ln))
+    return found
+
+
+def detect_usb_speed(devices: list[tuple[int | None, int | None, str]]) -> int | None:
+    """Detect MT7921 USB Device Speed (3=SuperSpeed, 2=High-Speed) from ioreg."""
+    proc = subprocess.run(["ioreg", "-p", "IOUSB", "-w0", "-l"], capture_output=True, text=True, check=False)
+    if proc.returncode != 0:
+        return None
+    target_vid_pids = {(vid, pid) for vid, pid, _ in devices if vid is not None and pid is not None}
+
+    stack: list[tuple[int, dict[str, str]]] = []
+    blocks: list[dict[str, str]] = []
+    for line in proc.stdout.splitlines():
+        indent = len(line) - len(line.lstrip(" |+"))
+        while stack and indent <= stack[-1][0]:
+            blocks.append(stack.pop()[1])
+        if "+-o " in line and "<class IOUSBHostDevice" in line:
+            stack.append((indent, {"node": line.strip()}))
+            continue
+        if not stack:
+            continue
+        cur = stack[-1][1]
+        for key in ("idVendor", "idProduct", "Device Speed"):
+            m = re.search(rf'"{key}"\s*=\s*(\d+)', line)
+            if m:
+                cur[key] = m.group(1)
+        for key in ("USB Vendor Name", "USB Product Name"):
+            m = re.search(rf'"{key}"\s*=\s*"([^"]*)"', line)
+            if m:
+                cur[key] = m.group(1)
+    while stack:
+        blocks.append(stack.pop()[1])
+
+    for blk in blocks:
+        vid = int(blk["idVendor"]) if "idVendor" in blk else None
+        pid = int(blk["idProduct"]) if "idProduct" in blk else None
+        if target_vid_pids and (vid, pid) in target_vid_pids and "Device Speed" in blk:
+            return int(blk["Device Speed"])
+    for blk in blocks:
+        blob = " ".join(blk.values()).lower()
+        if ("mediatek" in blob or blk.get("idVendor") == "3725") and "Device Speed" in blk:
+            return int(blk["Device Speed"])
+    return None
+
+
+def parse_kv_line(line: str) -> dict[str, str]:
+    """Parse 'summary key=val ...' even if a status value contains spaces."""
+    matches = list(re.finditer(r"(?:^|\s)([A-Za-z_][A-Za-z0-9_]*)=", line))
+    out: dict[str, str] = {}
+    for idx, m in enumerate(matches):
+        key = m.group(1)
+        val_start = m.end()
+        val_end = matches[idx + 1].start() if idx + 1 < len(matches) else len(line)
+        out[key] = line[val_start:val_end].strip()
+    return out
+
+
+def parse_summary(stderr_text: str) -> dict[str, str]:
+    """Find and parse the final summary line from mt7921_burst_rx stderr."""
+    summary_line = ""
+    for line in stderr_text.splitlines():
+        s = line.strip()
+        if s.startswith("summary "):
+            summary_line = s
+    if not summary_line:
+        return {}
+    return parse_kv_line(summary_line[len("summary "):])
+
+
+def run_burst_case(
+    label: str,
+    freq_hz: int,
+    rate: int,
+    gain: str,
+    gate_mode: int,
+    thresh: int,
+    cp_thresh: int | None,
+    seconds: float,
+) -> tuple[dict[str, str], bool]:
+    """Run one mt7921_burst_rx smoke test and return (row_dict, passed)."""
+    cmd = [
+        str(BURST_RX),
+        "--frequency", str(freq_hz),
+        "--rate", str(rate),
+        "--gain", gain,
+        "--gate-mode", str(gate_mode),
+        "--thresh", str(thresh),
+        "--seconds", f"{seconds:.2f}",
+    ]
+    if cp_thresh is not None:
+        cmd.extend(["--cp-thresh", str(cp_thresh)])
+
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=max(seconds + 20.0, 25.0),
+            check=False,
+        )
+        rc = proc.returncode
+        stderr_text = proc.stderr
+    except subprocess.TimeoutExpired as exc:
+        rc = -1
+        stderr_text = (exc.stderr or b"").decode("utf-8", "replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
+
+    kv = parse_summary(stderr_text)
+    stream = kv.get("stream", f"missing(rc={rc})")
+    reset = kv.get("reset", "missing")
+    overruns = kv.get("overruns", "-")
+    dma_errors = kv.get("dma_errors", "-")
+
+    passed = (
+        rc == 0
+        and bool(kv)
+        and stream == "success"
+        and reset == "success"
+        and overruns == "0"
+        and dma_errors == "0"
+    )
+    if not passed:
+        print(f"\n[FAIL] {label} (rc={rc})", file=sys.stderr)
+        if stderr_text.strip():
+            for ln in stderr_text.strip().splitlines()[-10:]:
+                print(f"  {ln}", file=sys.stderr)
+
+    mode_str = f"g{gate_mode}" + (f"/cp{cp_thresh}" if cp_thresh is not None else "")
+    row = {
+        "case": label,
+        "freq": f"{freq_hz // 1_000_000}",
+        "mode": mode_str,
+        "bursts": kv.get("bursts", "-"),
+        "cp_rej": kv.get("cp_rej", "-"),
+        "usb_mb_s": kv.get("usb_mb_s", "-"),
+        "max_scan_us": kv.get("max_scan_us", "-"),
+        "last_cp_us": kv.get("last_cp_us", "-"),
+        "last_drain_us": kv.get("last_drain_us", "-"),
+        "overruns": overruns,
+        "stream": stream,
+        "reset": reset,
+    }
+    return row, passed
+
+
+def run_legacy_case() -> tuple[dict[str, str], bool]:
+    """Run legacy birria_rx 40 MS/s 4M-sample capture into a temporary file."""
+    if not BIRRIA_RX.is_file():
+        return {
+            "case": "legacy_40m",
+            "freq": "5915",
+            "mode": "raw40M",
+            "bursts": "-",
+            "cp_rej": "-",
+            "usb_mb_s": "-",
+            "max_scan_us": "-",
+            "last_cp_us": "-",
+            "last_drain_us": "-",
+            "overruns": "-",
+            "stream": "missing binary",
+            "reset": "-",
+        }, False
+
+    with tempfile.TemporaryDirectory(prefix="mt7921-smoke-") as tmpdir:
+        tmpfile = Path(tmpdir) / "legacy.cs16"
+        cmd = [
+            str(BIRRIA_RX),
+            "--frequency", "5915000000",
+            "--rate", "40000000",
+            str(tmpfile),
+            "4000000",
+        ]
+        t0 = time.monotonic()
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=30.0, check=False)
+            wall = time.monotonic() - t0
+            rc = proc.returncode
+            stderr_text = proc.stderr
+        except subprocess.TimeoutExpired as exc:
+            wall = time.monotonic() - t0
+            rc = -1
+            stderr_text = (exc.stderr or b"").decode("utf-8", "replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
+
+        fsize = tmpfile.stat().st_size if tmpfile.is_file() else 0
+
+    m = re.search(
+        r"Saved\s+(\d+)\s+complex samples;\s+stream=([^;]+);\s+firmware state=(\d+);\s+stage=(\d+);\s+reset=(\S+)",
+        stderr_text,
+    )
+    samples = int(m.group(1)) if m else 0
+    stream = m.group(2).strip() if m else f"missing(rc={rc})"
+    reset = m.group(5).strip() if m else "missing"
+    mb_s = f"{fsize / (1e6 * wall):.1f}" if wall > 0 and fsize > 0 else "-"
+    passed = rc == 0 and m is not None and stream == "success" and reset == "success" and samples == 4_000_000
+    if not passed:
+        print(f"\n[FAIL] legacy_40m (rc={rc})", file=sys.stderr)
+        if stderr_text.strip():
+            for ln in stderr_text.strip().splitlines()[-10:]:
+                print(f"  {ln}", file=sys.stderr)
+
+    row = {
+        "case": "legacy_40m",
+        "freq": "5915",
+        "mode": "raw40M",
+        "bursts": "-",
+        "cp_rej": "-",
+        "usb_mb_s": mb_s,
+        "max_scan_us": "-",
+        "last_cp_us": "-",
+        "last_drain_us": "-",
+        "overruns": "0" if passed else "-",
+        "stream": stream,
+        "reset": reset,
+    }
+    return row, passed
+
+
+def print_table(rows: list[dict[str, str]]) -> None:
+    """Print aligned summary table."""
+    cols = [
+        ("case", 14, "<"),
+        ("freq", 5, ">"),
+        ("mode", 9, "<"),
+        ("bursts", 7, ">"),
+        ("cp_rej", 7, ">"),
+        ("usb_mb_s", 8, ">"),
+        ("max_scan_us", 11, ">"),
+        ("last_cp_us", 10, ">"),
+        ("last_drain_us", 13, ">"),
+        ("overruns", 8, ">"),
+        ("stream", 10, "<"),
+        ("reset", 8, "<"),
+    ]
+    header = " ".join(f"{name:{align}{width}}" for name, width, align in cols)
+    sep = " ".join("-" * width for _, width, _ in cols)
+    print(f"\n{header}\n{sep}")
+    for r in rows:
+        print(" ".join(f"{r[name]:{align}{width}}" for name, width, align in cols))
+
+
+def parse_args() -> argparse.Namespace:
+    ap = argparse.ArgumentParser(description="Run live MT7921 smoke tests.")
+    ap.add_argument("--seconds", type=float, default=3.0, help="Duration per burst test in seconds (default: 3.0)")
+    ap.add_argument("--skip-wifi", action="store_true", help="Skip 2437 MHz Wi-Fi band checks")
+    ap.add_argument("--skip-legacy", action="store_true", help="Skip legacy 40 MS/s birria_rx check")
+    return ap.parse_args()
+
+
+def main() -> int:
+    args = parse_args()
+    if args.seconds <= 0:
+        sys.exit("--seconds must be > 0")
+
+    devices = list_devices()
+    usb_speed = detect_usb_speed(devices)
+    speed_label = {3: "SuperSpeed (USB 3.x)", 2: "High-Speed (USB 2.0)", 1: "Full-Speed (USB 1.1)"}.get(
+        usb_speed, "unknown"
+    )
+    print(f"USB Speed: {speed_label}" + (f" (Device Speed = {usb_speed})" if usb_speed is not None else ""))
+
+    cases = [
+        ("cv2x_g2", 5915_000_000, 20_000_000, "5,8,2", 2, 24, None),
+        ("cv2x_g3", 5915_000_000, 20_000_000, "5,8,2", 3, 24, None),
+        ("cv2x_g3_cp48", 5915_000_000, 20_000_000, "5,8,2", 3, 24, 48),
+    ]
+    if not args.skip_wifi:
+        cases.extend([
+            ("wifi_g2", 2437_000_000, 20_000_000, "3,6,0", 2, 24, None),
+            ("wifi_g3_cp48", 2437_000_000, 20_000_000, "3,6,0", 3, 24, 48),
+        ])
+
+    rows: list[dict[str, str]] = []
+    all_passed = True
+
+    for label, freq_hz, rate, gain, gm, thresh, cp_thresh in cases:
+        print(f"Running {label} ({freq_hz // 1_000_000} MHz, {rate // 1_000_000} MS/s, gate-mode {gm})...", flush=True)
+        row, ok = run_burst_case(label, freq_hz, rate, gain, gm, thresh, cp_thresh, args.seconds)
+        rows.append(row)
+        all_passed = all_passed and ok
+        time.sleep(0.2)
+
+    if args.skip_legacy:
+        print("Skipping legacy birria_rx check (--skip-legacy).")
+    elif usb_speed == 2:
+        print("Skipping legacy birria_rx 40 MS/s check on USB 2.0 High-Speed (Device Speed = 2).")
+    else:
+        print("Running legacy_40m (5915 MHz, 40 MS/s, 4M samples)...", flush=True)
+        row, ok = run_legacy_case()
+        rows.append(row)
+        all_passed = all_passed and ok
+
+    print_table(rows)
+    return 0 if all_passed else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

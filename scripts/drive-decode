@@ -1,0 +1,356 @@
+#!/usr/bin/env python3
+"""Decode MT7921 burst archives and C5 captures, then print a paired summary."""
+
+import argparse
+from collections import defaultdict
+import csv
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+ACTIVE_LINK = Path("/private/tmp/v2x-active-40-drive")
+DRIVE_COMPACT = Path("/Users/jacob/Projects/v2x/cv2x-rs/target/release/examples/drive_compact")
+AUDIT_BIN = Path("/Users/jacob/Projects/v2x/cv2x-rs/target/release/examples/audit")
+
+
+def resolve_run_dir(arg_dir: str | None) -> Path:
+    """Resolve run_dir from CLI argument or the active drive pointer file."""
+    if arg_dir:
+        run_dir = Path(arg_dir).expanduser().resolve()
+    else:
+        if not ACTIVE_LINK.is_file():
+            sys.exit(f"No active drive pointer found at {ACTIVE_LINK}; pass run_dir explicitly.")
+        raw = ACTIVE_LINK.read_text(encoding="utf-8", errors="replace").strip()
+        if not raw:
+            sys.exit(f"Active drive pointer {ACTIVE_LINK} is empty; pass run_dir explicitly.")
+        run_dir = Path(raw).expanduser().resolve()
+    if not run_dir.is_dir():
+        sys.exit(f"Run directory does not exist: {run_dir}")
+    return run_dir
+
+
+def detect_sample_rate(seg_log: Path, win_csv: Path) -> int:
+    """Determine sample rate from segment log, else .windows.csv stride, else 40 MS/s."""
+    if seg_log.is_file():
+        text = seg_log.read_text(encoding="utf-8", errors="replace")
+        m = re.search(r"\bsample_rate=(\d+)", text)
+        if m:
+            rate = int(m.group(1))
+            if rate in (20_000_000, 40_000_000):
+                return rate
+    if win_csv.is_file():
+        samples: list[int] = []
+        with win_csv.open("r", encoding="utf-8", errors="replace") as fp:
+            reader = csv.reader(fp)
+            next(reader, None)  # header
+            for row in reader:
+                if not row:
+                    continue
+                try:
+                    samples.append(int(row[0]))
+                except ValueError:
+                    continue
+                if len(samples) == 2:
+                    break
+        if len(samples) == 2:
+            stride = samples[1] - samples[0]
+            if stride == 64_000:
+                return 40_000_000
+            if stride == 32_000:
+                return 20_000_000
+    return 40_000_000
+
+
+def count_windows(win_csv: Path) -> int:
+    """Count burst windows (data rows) in .windows.csv."""
+    rows = 0
+    with win_csv.open("r", encoding="utf-8", errors="replace") as fp:
+        for line in fp:
+            if line.strip():
+                rows += 1
+    return max(0, rows - 1)
+
+
+def run_replay(cs16: Path, rate: int, workers: int, dedup: bool, out_csv: Path, out_log: Path) -> None:
+    """Run drive_compact replay and atomically write CSV stdout and log stderr."""
+    cmd = [str(DRIVE_COMPACT), "replay", str(cs16), str(rate), str(workers)]
+    if dedup:
+        cmd.append("--dedup")
+    tmp_csv = out_csv.with_suffix(out_csv.suffix + ".tmp")
+    tmp_log = out_log.with_suffix(out_log.suffix + ".tmp")
+    with tmp_csv.open("wb") as f_out, tmp_log.open("wb") as f_err:
+        proc = subprocess.run(cmd, stdout=f_out, stderr=f_err, check=False)
+    if proc.returncode != 0:
+        err_text = tmp_log.read_text(encoding="utf-8", errors="replace").strip()
+        tmp_csv.unlink(missing_ok=True)
+        tmp_log.unlink(missing_ok=True)
+        sys.exit(f"drive_compact replay failed on {cs16.name} (rc={proc.returncode}):\n{err_text}")
+    tmp_csv.replace(out_csv)
+    tmp_log.replace(out_log)
+
+
+def parse_segment_decode(
+    csv_path: Path,
+    log_path: Path,
+    per_intersection: dict[str, list[int]],
+) -> dict[str, object]:
+    """Parse one segment's decode CSV and log."""
+    sci_rows = 0
+    csv_tb_rows = 0
+    spat_count = 0
+    map_count = 0
+    spat_ids: set[str] = set()
+    map_ids: set[str] = set()
+
+    with csv_path.open("r", encoding="utf-8", errors="replace", newline="") as fp:
+        reader = csv.DictReader(fp)
+        for row in reader:
+            sci_rows += 1
+            if row.get("tb") == "1":
+                csv_tb_rows += 1
+                msg = row.get("message") or ""
+                for iid in re.findall(r"\bSPAT:(\d+)", msg):
+                    spat_count += 1
+                    spat_ids.add(iid)
+                    per_intersection[iid][0] += 1
+                for iid in re.findall(r"\bMAP:(\d+)", msg):
+                    map_count += 1
+                    map_ids.add(iid)
+                    per_intersection[iid][1] += 1
+
+    sci_total = sci_rows
+    tb_direct = csv_tb_rows
+    tb_harq = 0
+    if log_path.is_file():
+        log_text = log_path.read_text(encoding="utf-8", errors="replace")
+        m = re.search(r"sci=(\d+)\s+tb_direct=(\d+)\s+tb_harq=(\d+)", log_text)
+        if m:
+            sci_total = int(m.group(1))
+            tb_direct = int(m.group(2))
+            tb_harq = int(m.group(3))
+
+    return {
+        "sci": sci_total,
+        "tb_direct": tb_direct,
+        "tb_harq": tb_harq,
+        "tb_total": tb_direct + tb_harq,
+        "spat": spat_count,
+        "map": map_count,
+        "spat_ids": spat_ids,
+        "map_ids": map_ids,
+    }
+
+
+def parse_c5_audit(audit_path: Path) -> dict[str, object]:
+    """Parse c5-audit.txt TOTAL and AUDIT lines."""
+    text = audit_path.read_text(encoding="utf-8", errors="replace")
+    captures = 0
+    tbs = 0
+    spat_blocks = 0
+    map_blocks = 0
+    spat_ids: set[str] = set()
+    map_ids: set[str] = set()
+    per_intersection: dict[str, list[int]] = defaultdict(lambda: [0, 0])
+    names: dict[str, str] = {}
+
+    m_tot = re.search(
+        r"TOTAL\s+\d+\s+files,\s+(\d+)\s+captures,\s+(\d+)\s+transport blocks,\s+(\d+)\s+SPAT blocks,\s+(\d+)\s+MAP blocks",
+        text,
+    )
+    if m_tot:
+        captures = int(m_tot.group(1))
+        tbs = int(m_tot.group(2))
+        spat_blocks = int(m_tot.group(3))
+        map_blocks = int(m_tot.group(4))
+
+    for line in text.splitlines():
+        m_aud = re.match(r"^AUDIT\s+(\d+)\s+\S+\s+\|\s+(.*)$", line.strip())
+        if not m_aud:
+            continue
+        cnt = int(m_aud.group(1))
+        payload = m_aud.group(2)
+        for part in re.split(r", (?=(?:MAP|SPAT)\s+\d+)", payload):
+            ms = re.match(r"^SPAT\s+(\d+)$", part)
+            mm = re.match(r"^MAP\s+(\d+)(?:\s+(.*))?$", part)
+            if ms:
+                iid = ms.group(1)
+                spat_ids.add(iid)
+                per_intersection[iid][0] += cnt
+            elif mm:
+                iid = mm.group(1)
+                map_ids.add(iid)
+                per_intersection[iid][1] += cnt
+                if mm.group(2):
+                    names[iid] = mm.group(2).strip()
+
+    return {
+        "captures": captures,
+        "tbs": tbs,
+        "spat": spat_blocks,
+        "map": map_blocks,
+        "spat_ids": spat_ids,
+        "map_ids": map_ids,
+        "per_intersection": per_intersection,
+        "names": names,
+    }
+
+
+def parse_args() -> argparse.Namespace:
+    ap = argparse.ArgumentParser(description="Decode paired MT7921 + ESP32-C5 drive capture.")
+    ap.add_argument(
+        "run_dir",
+        nargs="?",
+        default=None,
+        help=f"Capture run directory (default: path in {ACTIVE_LINK})",
+    )
+    ap.add_argument("--workers", type=int, default=8, help="Worker threads for drive_compact / audit (default: 8)")
+    ap.add_argument("--force", action="store_true", help="Re-run decodes and C5 audit even if cached outputs exist")
+    ap.add_argument("--dedup", action="store_true", help="Pass --dedup to drive_compact replay")
+    return ap.parse_args()
+
+
+def main() -> int:
+    args = parse_args()
+    if args.workers < 1:
+        sys.exit("--workers must be >= 1")
+    for binary in (DRIVE_COMPACT, AUDIT_BIN):
+        if not binary.is_file():
+            sys.exit(f"Missing required release binary: {binary}")
+
+    run_dir = resolve_run_dir(args.run_dir)
+    cs16_files = sorted(run_dir.glob("mt7921-*.cs16"))
+
+    stick_bursts = 0
+    stick_sci = 0
+    stick_direct = 0
+    stick_harq = 0
+    stick_tbs = 0
+    stick_spat = 0
+    stick_map = 0
+    stick_spat_ids: set[str] = set()
+    stick_map_ids: set[str] = set()
+    stick_per_int: dict[str, list[int]] = defaultdict(lambda: [0, 0])
+    seg_rows: list[tuple[str, int, int, int, int, int, int, int, str]] = []
+
+    for cs16 in cs16_files:
+        if cs16.stat().st_size == 0:
+            print(f"[skip] {cs16.name} (0 bytes)")
+            continue
+        win_csv = Path(f"{cs16}.windows.csv")
+        if not win_csv.is_file():
+            print(f"[skip] {cs16.name} (missing {win_csv.name})")
+            continue
+
+        stem = cs16.with_suffix("")
+        seg_log = Path(f"{stem}.log")
+        rate = detect_sample_rate(seg_log, win_csv)
+        bursts = count_windows(win_csv)
+
+        decode_csv = Path(f"{stem}-decode.csv")
+        decode_log = Path(f"{stem}-decode.log")
+        v2_csv = Path(f"{stem}-v2.csv")
+        v2_log = Path(f"{stem}-v2.log")
+
+        if not args.force and decode_csv.is_file() and decode_csv.stat().st_size > 0:
+            use_csv, use_log, source = decode_csv, decode_log, "cached(-decode)"
+        elif not args.force and v2_csv.is_file() and v2_csv.stat().st_size > 0:
+            use_csv, use_log, source = v2_csv, v2_log, "cached(-v2)"
+        else:
+            print(f"[decode] {cs16.name} rate={rate} workers={args.workers} dedup={args.dedup}")
+            run_replay(cs16, rate, args.workers, args.dedup, decode_csv, decode_log)
+            use_csv, use_log, source = decode_csv, decode_log, "replayed"
+
+        seg = parse_segment_decode(use_csv, use_log, stick_per_int)
+        stick_bursts += bursts
+        stick_sci += int(seg["sci"])
+        stick_direct += int(seg["tb_direct"])
+        stick_harq += int(seg["tb_harq"])
+        stick_tbs += int(seg["tb_total"])
+        stick_spat += int(seg["spat"])
+        stick_map += int(seg["map"])
+        stick_spat_ids.update(seg["spat_ids"])  # type: ignore[arg-type]
+        stick_map_ids.update(seg["map_ids"])    # type: ignore[arg-type]
+        seg_rows.append((
+            cs16.name,
+            rate // 1_000_000,
+            bursts,
+            int(seg["sci"]),
+            int(seg["tb_total"]),
+            int(seg["tb_direct"]),
+            int(seg["tb_harq"]),
+            int(seg["spat"]),
+            source,
+        ))
+
+    c5_dir = run_dir / "c5"
+    audit_path = run_dir / "c5-audit.txt"
+    c5_info: dict[str, object] | None = None
+    if c5_dir.is_dir():
+        if args.force or not (audit_path.is_file() and audit_path.stat().st_size > 0):
+            print(f"[audit] {c5_dir} workers={args.workers}")
+            tmp_audit = audit_path.with_suffix(".txt.tmp")
+            with tmp_audit.open("wb") as f_out:
+                proc = subprocess.run(
+                    [str(AUDIT_BIN), str(c5_dir), str(args.workers)],
+                    stdout=f_out,
+                    stderr=subprocess.PIPE,
+                    check=False,
+                )
+            if proc.returncode != 0:
+                tmp_audit.unlink(missing_ok=True)
+                sys.exit(f"audit failed (rc={proc.returncode}): {proc.stderr.decode('utf-8', 'replace')}")
+            tmp_audit.replace(audit_path)
+        c5_info = parse_c5_audit(audit_path)
+    elif audit_path.is_file() and audit_path.stat().st_size > 0:
+        c5_info = parse_c5_audit(audit_path)
+
+    print(f"\nRun: {run_dir}")
+    if seg_rows:
+        print("\nMT7921 Segments:")
+        print(f"  {'Segment':<16} {'Rate':>5} {'Bursts':>8} {'SCI':>7} {'TBs':>7} {'Direct':>7} {'HARQ':>6} {'SPaT':>7} {'Source'}")
+        for name, rm, b, sci, tb, td, th, sp, src in seg_rows:
+            print(f"  {name:<16} {rm:>4}M {b:>8,} {sci:>7,} {tb:>7,} {td:>7,} {th:>6,} {sp:>7,} {src}")
+
+    print("\nStick vs C5 Summary:")
+    print(f"  {'Metric':<20} {'Stick (MT7921)':>24} {'C5 (ESP32-C5)':>24}")
+    print(f"  {'-' * 20} {'-' * 24} {'-' * 24}")
+    if c5_info is not None:
+        c5_caps = f"{int(c5_info['captures']):,}"
+        c5_tbs = f"{int(c5_info['tbs']):,}"
+        c5_spat = f"{int(c5_info['spat']):,} ({len(c5_info['spat_ids'])} IDs)"  # type: ignore[arg-type]
+        c5_map = f"{int(c5_info['map']):,} ({len(c5_info['map_ids'])} IDs)"    # type: ignore[arg-type]
+    else:
+        c5_caps = c5_tbs = c5_spat = c5_map = "N/A"
+
+    print(f"  {'Windows / Captures':<20} {stick_bursts:>24,} {c5_caps:>24}")
+    print(f"  {'SCI candidates':<20} {stick_sci:>24,} {'-':>24}")
+    stick_tb_str = f"{stick_tbs:,} ({stick_direct:,}+{stick_harq:,}H)"
+    print(f"  {'Transport blocks':<20} {stick_tb_str:>24} {c5_tbs:>24}")
+    stick_spat_str = f"{stick_spat:,} ({len(stick_spat_ids)} IDs)"
+    stick_map_str = f"{stick_map:,} ({len(stick_map_ids)} IDs)"
+    print(f"  {'SPaT blocks':<20} {stick_spat_str:>24} {c5_spat:>24}")
+    print(f"  {'MAP blocks':<20} {stick_map_str:>24} {c5_map:>24}")
+
+    c5_per_int: dict[str, list[int]] = c5_info["per_intersection"] if c5_info is not None else {}  # type: ignore[assignment]
+    c5_names: dict[str, str] = c5_info["names"] if c5_info is not None else {}  # type: ignore[assignment]
+    all_ids = sorted(
+        set(stick_per_int) | set(c5_per_int),
+        key=lambda x: (0, int(x)) if x.isdigit() else (1, x),
+    )
+    if all_ids:
+        print("\nPer-Intersection Breakdown:")
+        print(f"  {'ID':>6}  {'Stick SPaT/MAP':>14}  {'C5 SPaT/MAP':>14}  {'Name'}")
+        print(f"  {'-' * 6}  {'-' * 14}  {'-' * 14}  {'-' * 36}")
+        for iid in all_ids:
+            s_sp, s_mp = stick_per_int.get(iid, [0, 0])
+            c_sp, c_mp = c5_per_int.get(iid, [0, 0])
+            s_str = f"{s_sp:>6,}/{s_mp:<5,}"
+            c_str = f"{c_sp:>6,}/{c_mp:<5,}" if c5_info is not None else f"{'-':>6}/{'-':<5}"
+            print(f"  {iid:>6}  {s_str:>14}  {c_str:>14}  {c5_names.get(iid, '')}")
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

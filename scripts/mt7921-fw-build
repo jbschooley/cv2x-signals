@@ -1,0 +1,80 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+TOOLCHAIN_BIN="/Users/jacob/Projects/v2x/toolchain/nds32le-elf/bin"
+BIRRIA_DIR="/Users/jacob/Projects/v2x/mt7921-gate/birriasdr"
+BUILD_DIR="${BIRRIA_DIR}/build"
+REBUILD_PY="${BIRRIA_DIR}/tools/rebuild_firmware.py"
+SIM_PY="/Users/jacob/Projects/v2x/mt7921-gate/sim_iq_burst.py"
+
+CHECK=0
+RUN_SIM=0
+CLEAN=0
+
+usage() {
+    cat <<'EOF'
+Usage: mt7921-fw-build [--check] [--sim] [--clean] [-h|--help]
+
+Build MT7921 NDS32 firmware header, configure/build birriasdr, and run CTest.
+
+Options:
+  --check     Pass --check to rebuild_firmware.py (verify header without overwriting)
+  --sim       Also run sim_iq_burst.py after CTest
+  --clean     Remove birriasdr/build before configuring CMake
+  -h, --help  Show this help message and exit
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --check)
+            CHECK=1
+            shift
+            ;;
+        --sim)
+            RUN_SIM=1
+            shift
+            ;;
+        --clean)
+            CLEAN=1
+            shift
+            ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        *)
+            echo "Unknown option: $1" >&2
+            usage >&2
+            exit 2
+            ;;
+    esac
+done
+
+export PATH="${TOOLCHAIN_BIN}:${PATH}"
+
+fw_args=()
+if [[ "$CHECK" -eq 1 ]]; then
+    fw_args+=(--check)
+fi
+echo "==> Firmware rebuild (${fw_args[*]:-update header})"
+python3 "$REBUILD_PY" "${fw_args[@]}"
+
+if [[ "$CLEAN" -eq 1 ]]; then
+    echo "==> Cleaning $BUILD_DIR"
+    rm -rf "$BUILD_DIR"
+fi
+
+echo "==> Configuring CMake in $BUILD_DIR"
+cmake -S "$BIRRIA_DIR" -B "$BUILD_DIR" -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON
+
+echo "==> Building birriasdr"
+cmake --build "$BUILD_DIR" -j
+
+echo "==> Running CTest"
+ctest --test-dir "$BUILD_DIR" --output-on-failure
+
+if [[ "$RUN_SIM" -eq 1 ]]; then
+    echo "==> Running IQ burst simulator ($SIM_PY)"
+    python3 "$SIM_PY"
+fi
