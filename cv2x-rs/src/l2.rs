@@ -5,6 +5,7 @@
 //! extensions and regional parts are skipped by their open-type lengths. Every read is bounds
 //! checked: malformed input gives `Err(Stop)`, never a panic.
 
+use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
@@ -62,12 +63,13 @@ pub enum Message {
 
 // ── L2 ───────────────────────────────────────────────────────────────────────
 
-/// Transport block -> J2735 MessageFrame bytes.
-pub fn unwrap(b: &[u8]) -> R<&[u8]> {
+/// Extract `(src, dst, Vec<(lcid, mac_sdu_slice)>)` for all non-padding SDUs in a MAC PDU.
+pub fn mac_sdus(b: &[u8]) -> R<([u8; 3], [u8; 3], Vec<(u8, &[u8])>)> {
     if b.len() < 8 || b[0] >> 4 != 3 {
         return stop("mac version");
     }
-    // MAC subheaders: (lcid, len or None = to the end)
+    let src = [b[1], b[2], b[3]];
+    let dst = [b[4], b[5], b[6]];
     let mut i = 7;
     let mut subs: Vec<(u8, Option<usize>)> = Vec::new();
     loop {
@@ -94,7 +96,7 @@ pub fn unwrap(b: &[u8]) -> R<&[u8]> {
             return stop("mac: too many subheaders");
         }
     }
-    let mut sdu: Option<(usize, usize)> = None;
+    let mut sdus = Vec::new();
     for (lcid, ln) in subs {
         if lcid == 31 {
             continue; // padding
@@ -103,12 +105,24 @@ pub fn unwrap(b: &[u8]) -> R<&[u8]> {
         if i + ln > b.len() {
             return stop("mac sdu past end");
         }
-        sdu.get_or_insert((i, ln));
+        sdus.push((lcid, &b[i..i + ln]));
         i += ln;
     }
-    let (start, len) = sdu.ok_or_else(|| Stop("mac: no sdu".into()))?;
-    let pdu = &b[start..start + len];
-    let sdu = rlc_um5(pdu)?;
+    if sdus.is_empty() {
+        return stop("mac: no sdu");
+    }
+    Ok((src, dst, sdus))
+}
+
+/// Transport block -> J2735 MessageFrame bytes (first complete SDU only; see `RlcReassembler` for split messages).
+pub fn unwrap(b: &[u8]) -> R<&[u8]> {
+    let (_, _, sdus) = mac_sdus(b)?;
+    let sdu = rlc_um5(sdus[0].1)?;
+    unwrap_sdu(sdu)
+}
+
+/// Complete RLC SDU (PDCP SLRB header onward) -> J2735 MessageFrame bytes.
+pub fn unwrap_sdu(sdu: &[u8]) -> R<&[u8]> {
     // PDCP SLRB, non-IP: 5-byte header with SDU type 3 in the top bits
     if at(sdu, 0)? >> 5 != 3 {
         return stop("pdcp: not non-IP");
@@ -160,12 +174,10 @@ pub fn unwrap(b: &[u8]) -> R<&[u8]> {
     dot2(&sdu[..p + ln], p, 0)
 }
 
-/// RLC UM PDU with 5-bit SN -> the first SDU that both starts and ends in it.
-/// Header FI(2) E(1) SN(5), then while E=1 an E(1)+LI(11) per SDU but the last; FI bit 1 set =
-/// the first element continues an earlier SDU, bit 0 set = the last one continues in a later PDU.
-fn rlc_um5(pdu: &[u8]) -> R<&[u8]> {
+/// Parse an RLC UM PDU with 5-bit SN into `(fi, sn, elements)`.
+pub fn rlc_um5_elements(pdu: &[u8]) -> R<(u8, u8, Vec<&[u8]>)> {
     let h = at(pdu, 0)?;
-    let (fi, mut ext) = (h >> 6, (h >> 5) & 1);
+    let (fi, mut ext, sn) = (h >> 6, (h >> 5) & 1, h & 0x1f);
     let mut bit = 8usize;
     let mut lis: Vec<usize> = Vec::new();
     let get = |q: usize| at(pdu, q / 8).map(|v| (v >> (7 - q % 8)) & 1);
@@ -182,14 +194,26 @@ fn rlc_um5(pdu: &[u8]) -> R<&[u8]> {
     let used: usize = lis.iter().sum();
     let rest = pdu.len().checked_sub(p + used).ok_or_else(|| Stop("rlc: LIs past end".into()))?;
     lis.push(rest);
-    let last = lis.len() - 1;
-    for (k, &n) in lis.iter().enumerate() {
+    let mut elems = Vec::with_capacity(lis.len());
+    for n in lis {
+        elems.push(&pdu[p..p + n]);
+        p += n;
+    }
+    Ok((fi, sn, elems))
+}
+
+/// RLC UM PDU with 5-bit SN -> the first SDU that both starts and ends in it.
+/// Header FI(2) E(1) SN(5), then while E=1 an E(1)+LI(11) per SDU but the last; FI bit 1 set =
+/// the first element continues an earlier SDU, bit 0 set = the last one continues in a later PDU.
+fn rlc_um5(pdu: &[u8]) -> R<&[u8]> {
+    let (fi, _, elems) = rlc_um5_elements(pdu)?;
+    let last = elems.len() - 1;
+    for (k, elem) in elems.into_iter().enumerate() {
         let starts = k > 0 || fi & 2 == 0;
         let ends = k < last || fi & 1 == 0;
-        if starts && ends && n > 0 {
-            return Ok(&pdu[p..p + n]);
+        if starts && ends && !elem.is_empty() {
+            return Ok(elem);
         }
-        p += n;
     }
     stop("rlc: no complete SDU (segment of a split message)")
 }
@@ -244,9 +268,9 @@ fn message_frame(f: &[u8]) -> R<(u32, Bits<'_>)> {
     Ok((id, Bits { d: f, pos: start, end: start + 8 * ln }))
 }
 
-/// One transport block -> messages (empty for other J2735 messages). `year`: the year moy counts from.
-pub fn decode(tb: &[u8], year: i32) -> R<Vec<Message>> {
-    let frame = unwrap(tb)?;
+/// One complete RLC SDU -> J2735 SPAT/MapData messages (empty for other J2735 message types).
+pub fn decode_sdu(sdu: &[u8], year: i32) -> R<Vec<Message>> {
+    let frame = unwrap_sdu(sdu)?;
     let (id, mut b) = message_frame(frame)?;
     let mut out = Vec::new();
     match id {
@@ -255,6 +279,254 @@ pub fn decode(tb: &[u8], year: i32) -> R<Vec<Message>> {
         _ => {}
     }
     Ok(out)
+}
+
+/// One transport block -> messages (empty for other J2735 messages). `year`: the year moy counts from.
+pub fn decode(tb: &[u8], year: i32) -> R<Vec<Message>> {
+    let (_, _, sdus) = mac_sdus(tb)?;
+    let mut out = Vec::new();
+    let mut any_complete = false;
+    let mut first_err = None;
+    for (_, pdu) in sdus {
+        let (fi, _, elems) = match rlc_um5_elements(pdu) {
+            Ok(v) => v,
+            Err(e) => {
+                first_err.get_or_insert(e);
+                continue;
+            }
+        };
+        let last = elems.len() - 1;
+        for (k, elem) in elems.into_iter().enumerate() {
+            let starts = k > 0 || fi & 2 == 0;
+            let ends = k < last || fi & 1 == 0;
+            if starts && ends && !elem.is_empty() {
+                match decode_sdu(elem, year) {
+                    Ok(mut ms) => {
+                        any_complete = true;
+                        out.append(&mut ms);
+                    }
+                    Err(e) => {
+                        first_err.get_or_insert(e);
+                    }
+                }
+            }
+        }
+    }
+    if any_complete {
+        Ok(out)
+    } else if let Some(e) = first_err {
+        Err(e)
+    } else {
+        stop("rlc: no complete SDU (segment of a split message)")
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum SegRole {
+    Start,
+    Middle,
+    End,
+}
+
+type StreamKey = ([u8; 3], [u8; 3], u8);
+
+enum ChainStatus {
+    Completed(Vec<u8>),
+    Duplicate,
+    Incomplete,
+}
+
+#[derive(Default)]
+struct SegStream {
+    last_t_us: i64,
+    segs: BTreeMap<(u8, SegRole), (i64, Vec<u8>)>,
+    completed: Vec<(u8, i64)>,
+}
+
+/// Stateful per-stream RLC UM 5-bit sequence-number reassembler for multi-subframe PDCP SDUs
+/// (such as large MapData frames split across consecutive transmissions).
+#[derive(Default)]
+pub struct RlcReassembler {
+    streams: BTreeMap<StreamKey, SegStream>,
+    pub reassembled: u64,
+}
+
+impl RlcReassembler {
+    const SEG_TTL_US: i64 = 2_000_000;
+    const CHAIN_GAP_US: i64 = 1_000_000;
+    const DUP_TTL_US: i64 = 200_000;
+    const MAX_STREAMS: usize = 64;
+    const MAX_CHAIN_STEPS: usize = 16;
+    const MAX_SDU_BYTES: usize = 8192;
+
+    fn dt(later: i64, earlier: i64) -> i64 {
+        later.wrapping_sub(earlier) as u32 as i32 as i64
+    }
+
+    fn insert_and_assemble(
+        stream: &mut SegStream,
+        sn: u8,
+        role: SegRole,
+        bytes: Vec<u8>,
+        t_us: i64,
+    ) -> ChainStatus {
+        stream.last_t_us = t_us;
+        stream
+            .segs
+            .retain(|_, (st, _)| Self::dt(t_us, *st).abs() <= Self::SEG_TTL_US);
+        stream
+            .completed
+            .retain(|&(_, ct)| Self::dt(t_us, ct).abs() <= Self::DUP_TTL_US);
+        stream.segs.insert((sn & 31, role), (t_us, bytes));
+
+        let starts: Vec<u8> = stream
+            .segs
+            .keys()
+            .filter_map(|&(ssn, r)| (r == SegRole::Start).then_some(ssn))
+            .collect();
+        for start_sn in starts {
+            let Some(&(t0, _)) = stream.segs.get(&(start_sn, SegRole::Start)) else {
+                continue;
+            };
+            let mut prev_t = t0;
+            let mut keys = Vec::new();
+            keys.push((start_sn, SegRole::Start));
+            let mut end_found = false;
+            for step in 1..=Self::MAX_CHAIN_STEPS {
+                let cur_sn = (start_sn + step as u8) & 31;
+                if let Some(&(te, _)) = stream.segs.get(&(cur_sn, SegRole::End)) {
+                    if Self::dt(te, prev_t).abs() <= Self::CHAIN_GAP_US {
+                        keys.push((cur_sn, SegRole::End));
+                        end_found = true;
+                        break;
+                    }
+                }
+                if let Some(&(tm, _)) = stream.segs.get(&(cur_sn, SegRole::Middle)) {
+                    if Self::dt(tm, prev_t).abs() <= Self::CHAIN_GAP_US {
+                        keys.push((cur_sn, SegRole::Middle));
+                        prev_t = tm;
+                        continue;
+                    }
+                }
+                break;
+            }
+            if !end_found {
+                continue;
+            }
+            let total: usize = keys
+                .iter()
+                .filter_map(|k| stream.segs.get(k).map(|v| v.1.len()))
+                .sum();
+            let dup = stream
+                .completed
+                .iter()
+                .any(|&(csn, ct)| csn == start_sn && Self::dt(t0, ct).abs() <= Self::DUP_TTL_US);
+            let mut out = Vec::with_capacity(if dup || total > Self::MAX_SDU_BYTES { 0 } else { total });
+            for k in &keys {
+                if let Some((_, seg)) = stream.segs.remove(k) {
+                    if !dup && total <= Self::MAX_SDU_BYTES {
+                        out.extend_from_slice(&seg);
+                    }
+                }
+            }
+            if dup {
+                return ChainStatus::Duplicate;
+            }
+            if total > Self::MAX_SDU_BYTES {
+                return ChainStatus::Incomplete;
+            }
+            if stream.completed.len() >= 16 {
+                stream.completed.remove(0);
+            }
+            stream.completed.push((start_sn, t0));
+            return ChainStatus::Completed(out);
+        }
+        ChainStatus::Incomplete
+    }
+
+    /// Feed a decoded transport block at capture clock `t_us` (microseconds), decoding any complete
+    /// SDUs immediately and buffering/reassembling split RLC UM segments per `(src, dst, lcid)`.
+    pub fn feed(&mut self, tb: &[u8], t_us: i64, year: i32) -> R<Vec<Message>> {
+        let (src, dst, sdus) = mac_sdus(tb)?;
+        let mut out = Vec::new();
+        let mut any_ok = false;
+        let mut buffered = false;
+        let mut dup_seg = false;
+        let mut first_err = None;
+
+        for (lcid, pdu) in sdus {
+            let (fi, sn, elems) = match rlc_um5_elements(pdu) {
+                Ok(v) => v,
+                Err(e) => {
+                    first_err.get_or_insert(e);
+                    continue;
+                }
+            };
+            let last = elems.len() - 1;
+            for (k, elem) in elems.into_iter().enumerate() {
+                if elem.is_empty() {
+                    continue;
+                }
+                let starts = k > 0 || fi & 2 == 0;
+                let ends = k < last || fi & 1 == 0;
+                if starts && ends {
+                    match decode_sdu(elem, year) {
+                        Ok(mut ms) => {
+                            any_ok = true;
+                            out.append(&mut ms);
+                        }
+                        Err(e) => {
+                            first_err.get_or_insert(e);
+                        }
+                    }
+                } else {
+                    let role = match (starts, ends) {
+                        (true, false) => SegRole::Start,
+                        (false, true) => SegRole::End,
+                        _ => SegRole::Middle,
+                    };
+                    if !self.streams.contains_key(&(src, dst, lcid)) && self.streams.len() >= Self::MAX_STREAMS {
+                        if let Some(evict) = self
+                            .streams
+                            .iter()
+                            .max_by_key(|(_, s)| Self::dt(t_us, s.last_t_us))
+                            .map(|(&k, _)| k)
+                        {
+                            self.streams.remove(&evict);
+                        }
+                    }
+                    let stream = self.streams.entry((src, dst, lcid)).or_default();
+                    match Self::insert_and_assemble(stream, sn, role, elem.to_vec(), t_us) {
+                        ChainStatus::Completed(assembled) => {
+                            self.reassembled += 1;
+                            match decode_sdu(&assembled, year) {
+                                Ok(mut ms) => {
+                                    any_ok = true;
+                                    out.append(&mut ms);
+                                }
+                                Err(e) => {
+                                    first_err.get_or_insert(e);
+                                }
+                            }
+                        }
+                        ChainStatus::Duplicate => dup_seg = true,
+                        ChainStatus::Incomplete => buffered = true,
+                    }
+                }
+            }
+        }
+        if any_ok {
+            Ok(out)
+        } else if let Some(e) = first_err {
+            Err(e)
+        } else if dup_seg {
+            stop("rlc: duplicate segmented SDU")
+        } else if buffered {
+            stop("rlc: segment buffered")
+        } else {
+            stop("rlc: no complete SDU (segment of a split message)")
+        }
+    }
 }
 
 // ── UPER reader ──────────────────────────────────────────────────────────────
@@ -879,5 +1151,83 @@ mod vector_tests {
 
     fn hex(s: &str) -> Vec<u8> {
         (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect()
+    }
+}
+
+#[cfg(test)]
+mod rlc_reassembly_tests {
+    use super::*;
+
+    fn hex(s: &str) -> Vec<u8> {
+        (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect()
+    }
+
+    fn wrap_map_sdu(map_payload: &[u8]) -> Vec<u8> {
+        assert!(map_payload.len() < 120);
+        let mut frame = alloc::vec![0x00, 0x12, map_payload.len() as u8];
+        frame.extend_from_slice(map_payload);
+        let mut dot2 = alloc::vec![0x03, 0x80, frame.len() as u8];
+        dot2.extend_from_slice(&frame);
+        let mut sdu = alloc::vec![0x60, 0x00, 0x00, 0x00, 0x00, 0x01, 0x03, 0x00, 0xe0, 0x00, 0x00, 0x17, dot2.len() as u8];
+        sdu.extend_from_slice(&dot2);
+        sdu
+    }
+
+    fn make_mac_tb(src: [u8; 3], fi: u8, sn: u8, elems: &[&[u8]]) -> Vec<u8> {
+        let mut out = alloc::vec![0x30, src[0], src[1], src[2], 0xaa, 0xaa, 0xaa, 0x03];
+        let ext = u8::from(elems.len() > 1);
+        out.push(((fi & 3) << 6) | (ext << 5) | (sn & 31));
+        if elems.len() == 2 {
+            let li = elems[0].len();
+            assert!(li < 2048);
+            out.push((li >> 4) as u8);
+            out.push(((li & 0x0f) << 4) as u8);
+        } else {
+            assert_eq!(elems.len(), 1);
+        }
+        for e in elems {
+            out.extend_from_slice(e);
+        }
+        out
+    }
+
+    #[test]
+    fn reassembles_split_sdu_across_sn_wrap_and_dedups_retransmissions() {
+        let map_payload = hex("08000001e960026d60058145901dc008000b000000000802000402f40001200000098052da7ffbe8fd00");
+        let sdu = wrap_map_sdu(&map_payload);
+        let (p0, rest) = sdu.split_at(20);
+        let (p1, p2) = rest.split_at(20);
+        let tb0 = make_mac_tb([0xeb, 0x53, 0xc3], 0b01, 30, &[p0]);
+        let tb1 = make_mac_tb([0xeb, 0x53, 0xc3], 0b11, 31, &[p1]);
+        let tb2 = make_mac_tb([0xeb, 0x53, 0xc3], 0b10, 0, &[p2]);
+
+        let mut reasm = RlcReassembler::default();
+        // Out-of-order segment delivery: 30, 0, then 31 completes the chain across 31->0 wrap
+        assert!(reasm.feed(&tb0, 1_000_000, 2026).is_err());
+        assert!(reasm.feed(&tb2, 1_020_000, 2026).is_err());
+        let msgs = reasm.feed(&tb1, 1_010_000, 2026).expect("third segment should complete SDU");
+        assert_eq!(msgs.len(), 1);
+        assert!(matches!(&msgs[0], Message::Map(i) if i.lanes.len() == 2));
+        assert_eq!(reasm.reassembled, 1);
+
+        // Retransmissions of the same split segments (even in full 30,31,0 sequence) must not emit again
+        assert!(reasm.feed(&tb0, 1_005_000, 2026).is_err());
+        assert!(reasm.feed(&tb1, 1_015_000, 2026).is_err());
+        assert!(reasm.feed(&tb2, 1_025_000, 2026).is_err());
+        assert_eq!(reasm.reassembled, 1);
+    }
+
+    #[test]
+    fn decodes_multi_sdu_rlc_pdu_via_11bit_length_indicator() {
+        let map1 = wrap_map_sdu(&hex("08000001e960026d60058145901dc008000b000000000802000402f40001200000098052da7ffbe8fd00"));
+        let map2 = wrap_map_sdu(&hex("08000001e960026d60058145901dc010000a00040000001004000803f400026000000001004000805e800034000001300a5b4fff7d1fa0"));
+        let tb = make_mac_tb([0x11, 0x22, 0x33], 0b00, 7, &[&map1, &map2]);
+
+        let direct = decode(&tb, 2026).expect("stateless decode handles multi-SDU");
+        assert_eq!(direct.len(), 2);
+
+        let mut reasm = RlcReassembler::default();
+        let fed = reasm.feed(&tb, 5_000_000, 2026).expect("reassembler handles multi-SDU");
+        assert_eq!(fed.len(), 2);
     }
 }

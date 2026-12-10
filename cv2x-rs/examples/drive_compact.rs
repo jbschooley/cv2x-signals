@@ -2,7 +2,7 @@ use cv2x::screener::{
     self, Burst, Screener, BASE_RATE, BASE_WINDOW, DEDUP_CONTRAST_MIN, DEDUP_PEAK_MIN,
     DEFAULT_NMS_BLOCKS, PRE_US,
 };
-use cv2x::{l2, phy, Message};
+use cv2x::{l2, phy, HarqCache, Message};
 use std::collections::{BTreeSet, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
@@ -15,51 +15,107 @@ use std::{env, thread};
 const READ_CHUNK_BYTES: usize = 4 * 1024 * 1024;
 const ARCHIVE_REPORT_BLOCKS: u64 = 28_000; // ~2 s of 72 us blocks
 
-fn decode(
-    iq: &[u8],
-    absolute: u64,
+enum PhyOutcome {
+    Direct(Vec<u8>),
+    Soft(phy::SoftCopy),
+    Failed,
+}
+
+struct SciMeta {
+    sample: u64,
+    window_sample: u64,
+    peak: f32,
+    contrast: f32,
+    n_id_x: u32,
+    prb: usize,
+    mcs: u32,
+    conj: u8,
+    outcome: PhyOutcome,
+}
+
+fn format_tb_line(
+    meta: &SciMeta,
+    tb: Option<&[u8]>,
+    rate: u32,
+    rlc: &Mutex<l2::RlcReassembler>,
+) -> String {
+    let mut line = format!(
+        "{},{},{:.4},{:.4},{:04x},{},{},{},",
+        meta.sample,
+        meta.window_sample,
+        meta.peak,
+        meta.contrast,
+        meta.n_id_x,
+        meta.prb,
+        meta.mcs,
+        meta.conj,
+    );
+    let Some(tb) = tb else {
+        line += "0,,,";
+        return line;
+    };
+    line += "1,";
+    for b in tb.get(1..4).unwrap_or_default() {
+        line += &format!("{b:02x}");
+    }
+    line += ",";
+    let t_us = (meta.sample as i128 * 1_000_000 / rate as i128) as i64;
+    let res = rlc.lock().unwrap().feed(tb, t_us, 2026);
+    let payload = match res {
+        Ok(messages) => messages
+            .into_iter()
+            .map(|m| match m {
+                Message::Map(v) => format!("MAP:{}", v.id),
+                Message::Spat(v) => format!("SPAT:{}", v.id),
+            })
+            .collect::<Vec<_>>()
+            .join("|"),
+        Err(stop) => format!("STOP:{}", stop.0.replace(',', "/")),
+    };
+    line += &payload;
+    line += ",";
+    for b in tb {
+        line += &format!("{b:02x}");
+    }
+    line
+}
+
+fn decode_window_cs16(
+    cs16: &[u8],
+    window_sample: u64,
     rate: u32,
     peak: f32,
     contrast: f32,
     tables: &mut phy::Tables,
-) -> Option<(bool, String)> {
-    let mut sci = phy::receive_sci(iq, rate, 0, tables)?;
-    let sample = (absolute as i64 + sci.t0 as i64 * rate as i64 / 30_720_000).max(0);
-    let fields = phy::sci_fields(&sci.sci);
-    let mut line = format!(
-        "{sample},{absolute},{peak:.4},{contrast:.4},{:04x},{},{},{},",
-        sci.n_id_x,
-        sci.prb,
-        fields[4],
-        u8::from(sci.sf.conj)
-    );
-    if let Some(tb) = phy::decode_pssch(&mut sci, tables) {
-        line += "1,";
-        for b in tb.get(1..4).unwrap_or_default() {
-            line += &format!("{b:02x}");
-        }
-        line += ",";
-        let payload = match l2::decode(&tb, 2026) {
-            Ok(messages) => messages
-                .into_iter()
-                .map(|m| match m {
-                    Message::Map(v) => format!("MAP:{}", v.id),
-                    Message::Spat(v) => format!("SPAT:{}", v.id),
-                })
-                .collect::<Vec<_>>()
-                .join("|"),
-            Err(stop) => format!("STOP:{}", stop.0.replace(',', "/")),
+) -> Vec<SciMeta> {
+    let window_t_us = (window_sample as i128 * 1_000_000 / rate as i128) as i64;
+    let mut out = Vec::new();
+    for mut sci in phy::receive_all_scis_cs16(cs16, rate, 0, tables) {
+        let sample = (window_sample as i64 + sci.t0 as i64 * rate as i64 / 30_720_000).max(0) as u64;
+        let fields = phy::sci_fields(&sci.sci);
+        let meta_prb = sci.prb;
+        let meta_nid = sci.n_id_x;
+        let meta_conj = u8::from(sci.sf.conj);
+        let outcome = if let Some(tb) = phy::decode_pssch(&mut sci, tables) {
+            PhyOutcome::Direct(tb)
+        } else if let Some(soft) = phy::pssch_soft(&mut sci, tables, window_t_us) {
+            PhyOutcome::Soft(soft)
+        } else {
+            PhyOutcome::Failed
         };
-        line += &payload;
-        line += ",";
-        for b in tb {
-            line += &format!("{b:02x}");
-        }
-        Some((true, line))
-    } else {
-        line += "0,,,";
-        Some((false, line))
+        out.push(SciMeta {
+            sample,
+            window_sample,
+            peak,
+            contrast,
+            n_id_x: meta_nid,
+            prb: meta_prb,
+            mcs: fields[4],
+            conj: meta_conj,
+            outcome,
+        });
     }
+    out
 }
 
 fn read_chunk(input: &mut impl Read, buf: &mut [u8]) -> io::Result<usize> {
@@ -205,11 +261,13 @@ impl BurstQueue {
 fn live(rate: u32, workers: usize) -> io::Result<()> {
     let t0 = Instant::now();
     let mut screener = Screener::new(rate).expect("validated sample rate");
-    let window = screener.window_samples();
     let queue = BurstQueue::new(workers * 4);
+    let harq = Mutex::new(HarqCache::default());
+    let rlc = Mutex::new(l2::RlcReassembler::default());
     let bursts_total = AtomicU64::new(0);
     let sci_total = AtomicU64::new(0);
     let tb_total = AtomicU64::new(0);
+    let harq_total = AtomicU64::new(0);
 
     {
         let mut out = io::stdout().lock();
@@ -223,23 +281,41 @@ fn live(rate: u32, workers: usize) -> io::Result<()> {
         let mut jobs = Vec::with_capacity(workers);
         for _ in 0..workers {
             jobs.push(scope.spawn(|| -> io::Result<()> {
-                let mut packed = vec![0u8; window];
-                let mut levels = Vec::new();
                 let mut tables = phy::Tables::new();
                 while let Some(burst) = queue.pop() {
-                    screener::pack_cs16_nibble(&burst.iq, &mut levels, &mut packed);
-                    if let Some((has_tb, line)) = decode(
-                        &packed,
+                    let scis = decode_window_cs16(
+                        &burst.iq,
                         burst.window_sample,
                         rate,
                         burst.cp_peak,
                         burst.cp_contrast,
                         &mut tables,
-                    ) {
+                    );
+                    for mut meta in scis {
                         sci_total.fetch_add(1, Ordering::Relaxed);
-                        if has_tb {
-                            tb_total.fetch_add(1, Ordering::Relaxed);
-                        }
+                        let outcome = std::mem::replace(&mut meta.outcome, PhyOutcome::Failed);
+                        let tb = match outcome {
+                            PhyOutcome::Direct(tb) => {
+                                tb_total.fetch_add(1, Ordering::Relaxed);
+                                Some(tb)
+                            }
+                            PhyOutcome::Soft(soft) => {
+                                let pair = harq.lock().unwrap().pair(soft);
+                                if let Some((a, b)) = pair {
+                                    if let Some(tb) = cv2x::combine(&a, &b) {
+                                        harq_total.fetch_add(1, Ordering::Relaxed);
+                                        tb_total.fetch_add(1, Ordering::Relaxed);
+                                        Some(tb)
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                }
+                            }
+                            PhyOutcome::Failed => None,
+                        };
+                        let line = format_tb_line(&meta, tb.as_deref(), rate, &rlc);
                         let mut out = io::stdout().lock();
                         writeln!(out, "{line}")?;
                     }
@@ -272,11 +348,14 @@ fn live(rate: u32, workers: usize) -> io::Result<()> {
     })?;
 
     let seconds = scanned_samples as f64 / rate as f64;
+    let rlc_total = rlc.lock().unwrap().reassembled;
     eprintln!(
-        "live final seconds={seconds:.2} bursts={} sci={} tb={} wall_ms={}",
+        "live final seconds={seconds:.2} bursts={} sci={} tb={} harq={} rlc={} wall_ms={}",
         bursts_total.load(Ordering::Relaxed),
         sci_total.load(Ordering::Relaxed),
         tb_total.load(Ordering::Relaxed),
+        harq_total.load(Ordering::Relaxed),
+        rlc_total,
         t0.elapsed().as_millis()
     );
     Ok(())
@@ -401,21 +480,14 @@ fn replay(path: &str, rate: u32, workers: usize, dedup: bool) -> io::Result<()> 
     };
 
     let next = AtomicUsize::new(0);
-    {
-        let mut out = io::stdout().lock();
-        writeln!(
-            out,
-            "sample,window_sample,cp_peak,cp_contrast,nid,prb,mcs,conj,tb,source,message,hex"
-        )?;
-    }
-    thread::scope(|scope| {
+    let multi_sci_windows = AtomicU64::new(0);
+    let mut all_scis = thread::scope(|scope| -> io::Result<Vec<SciMeta>> {
         let jobs: Vec<_> = (0..workers)
             .map(|_| {
-                scope.spawn(|| -> io::Result<()> {
+                scope.spawn(|| -> io::Result<Vec<SciMeta>> {
                     let mut bytes = vec![0; 4 * window];
-                    let mut packed = vec![0; window];
-                    let mut levels = Vec::new();
                     let mut tables = phy::Tables::new();
+                    let mut local = Vec::new();
                     loop {
                         let k = next.fetch_add(1, Ordering::Relaxed);
                         let Some(&n) = indices.get(k) else {
@@ -423,23 +495,66 @@ fn replay(path: &str, rate: u32, workers: usize, dedup: bool) -> io::Result<()> 
                         };
                         let (sample, peak, contrast) = entries[n];
                         file.read_exact_at(&mut bytes, (4 * n * window) as u64)?;
-                        screener::pack_cs16_nibble(&bytes, &mut levels, &mut packed);
-                        if let Some((_, line)) =
-                            decode(&packed, sample, rate, peak, contrast, &mut tables)
-                        {
-                            let mut out = io::stdout().lock();
-                            writeln!(out, "{line}")?;
+                        let scis = decode_window_cs16(&bytes, sample, rate, peak, contrast, &mut tables);
+                        if scis.len() > 1 {
+                            multi_sci_windows.fetch_add(1, Ordering::Relaxed);
                         }
+                        local.extend(scis);
                     }
-                    Ok(())
+                    Ok(local)
                 })
             })
             .collect();
+        let mut all = Vec::new();
         for job in jobs {
-            job.join().expect("decoder worker panicked")?;
+            all.extend(job.join().expect("decoder worker panicked")?);
         }
-        Ok(())
-    })
+        Ok(all)
+    })?;
+
+    all_scis.sort_by_key(|s| (s.sample, s.window_sample, s.prb));
+
+    let mut harq = HarqCache::default();
+    let rlc = Mutex::new(l2::RlcReassembler::default());
+    let sci_count = all_scis.len();
+    let (mut tb_direct, mut tb_harq) = (0u64, 0u64);
+    let mut out = BufWriter::new(io::stdout().lock());
+    writeln!(
+        out,
+        "sample,window_sample,cp_peak,cp_contrast,nid,prb,mcs,conj,tb,source,message,hex"
+    )?;
+    for mut meta in all_scis {
+        let outcome = std::mem::replace(&mut meta.outcome, PhyOutcome::Failed);
+        let tb = match outcome {
+            PhyOutcome::Direct(tb) => {
+                tb_direct += 1;
+                Some(tb)
+            }
+            PhyOutcome::Soft(soft) => {
+                if let Some((a, b)) = harq.pair(soft) {
+                    if let Some(tb) = cv2x::combine(&a, &b) {
+                        harq.combined += 1;
+                        tb_harq += 1;
+                        Some(tb)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            }
+            PhyOutcome::Failed => None,
+        };
+        let line = format_tb_line(&meta, tb.as_deref(), rate, &rlc);
+        writeln!(out, "{line}")?;
+    }
+    out.flush()?;
+    let rlc_reassembled = rlc.lock().unwrap().reassembled;
+    eprintln!(
+        "replay summary sci={sci_count} tb_direct={tb_direct} tb_harq={tb_harq} rlc_reassembled={rlc_reassembled} multi_sci_windows={}",
+        multi_sci_windows.load(Ordering::Relaxed)
+    );
+    Ok(())
 }
 
 fn main() -> io::Result<()> {

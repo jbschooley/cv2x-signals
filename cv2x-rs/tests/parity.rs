@@ -2,7 +2,7 @@
 
 use std::fs;
 
-use cv2x::{l2, Decoder, Parser};
+use cv2x::{l2, phy, Decoder, Parser};
 use serde_json::Value;
 
 const FIX: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../v2x-capture-android/app/src/test/resources/");
@@ -89,10 +89,142 @@ fn wsmp_extension_fields() {
     assert!(matches!(&got[0], l2::Message::Spat(s) if s.id == 6515));
 }
 
-/// A real UDOT SPaT whose WSMP header carries extension fields (option bit set) still decodes.
+/// Real UDOT SPaT whose WSMP header carries extension fields (option bit set) still decodes.
 #[test]
 fn spat_with_wsmp_extension_fields() {
     let got = l2::decode(&hex(fs::read_to_string(format!("{FIX}wsmp_ext_spat.hex")).unwrap().trim()), 2026).unwrap();
     let g: Value = serde_json::from_str(&got[0].to_json()).unwrap();
     assert_eq!(g["spat"]["id"], 6515); // W Center St & Garden Park
+}
+
+fn nibble_to_cs16(raw: &[u8], scale: i16) -> Vec<u8> {
+    let s4 = |v: u8| if v > 7 { v as i16 - 16 } else { v as i16 };
+    let mut out = Vec::with_capacity(raw.len() * 4);
+    for &b in raw {
+        let i = s4(b >> 4) * scale;
+        let q = s4(b & 15) * scale;
+        out.extend_from_slice(&i.to_le_bytes());
+        out.extend_from_slice(&q.to_le_bytes());
+    }
+    out
+}
+
+/// Direct `cs16` input decodes every fixture transport block identically to the 4-bit nibble path.
+#[test]
+fn phy_cs16_matches_nibble() {
+    let recs = Parser::new().feed(&fs::read(format!("{FIX}phy_records.bin")).unwrap());
+    let exp: Vec<Vec<String>> = fs::read_to_string(format!("{FIX}phy_expected.csv")).unwrap()
+        .lines().map(|l| l.split(',').map(String::from).collect()).collect();
+    let mut tables = phy::Tables::new();
+    let (mut checked, mut matched) = (0, 0);
+    for (r, e) in recs.iter().zip(&exp) {
+        if e[2] == "-" {
+            continue;
+        }
+        checked += 1;
+        let cs16 = nibble_to_cs16(&r.iq, 256);
+        let got = phy::receive_sci_cs16(&cs16, r.sample_rate, r.foff_hz, &mut tables)
+            .and_then(|mut s| phy::decode_pssch(&mut s, &mut tables));
+        if got.as_deref() == Some(&hex(&e[2])[..]) {
+            matched += 1;
+        }
+    }
+    assert_eq!(matched, checked);
+}
+
+fn upsample_and_shift(raw: &[u8], conj: bool, fs_in: u32, foff_hz: i32, fs_out: u32) -> Vec<(f64, f64)> {
+    let x = phy::iq(raw, conj);
+    let n = x.len() / 2;
+    let m = (n as f64 * fs_out as f64 / fs_in as f64).floor() as usize;
+    let step = fs_in as f64 / fs_out as f64;
+    let hw = 16isize;
+    let w = 2.0 * std::f64::consts::PI * foff_hz as f64 / fs_out as f64;
+    let mut out = Vec::with_capacity(m);
+    for j in 0..m {
+        let u = j as f64 * step;
+        let k0 = u.floor() as isize;
+        let (mut re, mut im) = (0.0f64, 0.0f64);
+        for k in (k0 - hw + 1)..=(k0 + hw) {
+            if k < 0 || k as usize >= n {
+                continue;
+            }
+            let t = u - k as f64;
+            let tap = if t.abs() < 1e-12 {
+                1.0
+            } else {
+                let a = std::f64::consts::PI * t;
+                (a.sin() / a)
+                    * (0.42 + 0.5 * (a / hw as f64).cos() + 0.08 * (2.0 * a / hw as f64).cos())
+            };
+            let ku = k as usize;
+            re += x[2 * ku] as f64 * tap;
+            im += x[2 * ku + 1] as f64 * tap;
+        }
+        let (c, s) = ((w * j as f64).cos(), (w * j as f64).sin());
+        out.push((re * c - im * s, re * s + im * c));
+    }
+    out
+}
+
+fn to_cs16_bytes(iq: &[(f64, f64)]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(4 * iq.len());
+    for &(re, im) in iq {
+        let si = (re * 512.0).round().clamp(-32767.0, 32767.0) as i16;
+        let sq = (im * 512.0).round().clamp(-32767.0, 32767.0) as i16;
+        out.extend_from_slice(&si.to_le_bytes());
+        out.extend_from_slice(&sq.to_le_bytes());
+    }
+    out
+}
+
+/// Superimposing two distinct off-air transmitters synchronized on separate sub-channels at 20 MS/s
+/// lets `receive_all_scis_cs16` recover both transport blocks from a single 1 ms window.
+#[test]
+fn multi_sci_decodes_both_superimposed_subchannels() {
+    let recs = Parser::new().feed(&fs::read(format!("{FIX}phy_records.bin")).unwrap());
+    let mut tables = phy::Tables::new();
+    let mut decoded = Vec::new();
+    for r in recs {
+        if r.sample_rate != 5_000_000 {
+            continue;
+        }
+        if let Some(mut s) = phy::receive_sci(&r.iq, r.sample_rate, r.foff_hz, &mut tables) {
+            if let Some(tb) = phy::decode_pssch(&mut s, &mut tables) {
+                decoded.push((r, s.sf.conj, tb));
+            }
+        }
+    }
+    let (ra, ca, tba) = decoded[0].clone();
+    let (rb, cb, tbb) = decoded
+        .into_iter()
+        .find(|(r, _, tb)| tb != &tba && (r.foff_hz - ra.foff_hz).abs() >= 6_000_000)
+        .expect("second fixture record separated by >= 6 MHz");
+
+    let a = upsample_and_shift(&ra.iq, ca, ra.sample_rate, ra.foff_hz, 20_000_000);
+    let b = upsample_and_shift(&rb.iq, cb, rb.sample_rate, rb.foff_hz, 20_000_000);
+    let sci_a = phy::receive_sci_cs16(&to_cs16_bytes(&a), 20_000_000, 0, &mut tables).expect("solo a");
+    let sci_b = phy::receive_sci_cs16(&to_cs16_bytes(&b), 20_000_000, 0, &mut tables).expect("solo b");
+    let shift = ((sci_b.t0 - sci_a.t0) as f64 * 20_000_000.0 / 30_720_000.0).round() as isize;
+
+    let mut combined = Vec::with_capacity(4 * a.len());
+    for k in 0..a.len() {
+        let (br, bi) = usize::try_from(k as isize + shift)
+            .ok()
+            .and_then(|j| b.get(j))
+            .copied()
+            .unwrap_or((0.0, 0.0));
+        let si = ((a[k].0 + 0.5 * br) * 512.0).round().clamp(-32767.0, 32767.0) as i16;
+        let sq = ((a[k].1 + 0.5 * bi) * 512.0).round().clamp(-32767.0, 32767.0) as i16;
+        combined.extend_from_slice(&si.to_le_bytes());
+        combined.extend_from_slice(&sq.to_le_bytes());
+    }
+
+    let scis = phy::receive_all_scis_cs16(&combined, 20_000_000, 0, &mut tables);
+    assert!(scis.len() >= 2, "expected >=2 SCIs, got {}", scis.len());
+    let tbs: Vec<Vec<u8>> = scis
+        .into_iter()
+        .filter_map(|mut s| phy::decode_pssch(&mut s, &mut tables))
+        .collect();
+    assert!(tbs.contains(&tba), "missing first TB in multi-SCI output");
+    assert!(tbs.contains(&tbb), "missing second TB in multi-SCI output");
 }

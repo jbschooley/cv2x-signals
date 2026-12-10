@@ -140,6 +140,37 @@ pub fn iq(raw: &[u8], conj: bool) -> Vec<F> {
     x
 }
 
+/// Little-endian signed 16-bit complex IQ (`cs16`) -> complex `f32`, mean removed and normalized
+/// to nibble-comparable RMS (~4.0) while preserving full 16-bit dynamic range.
+pub fn iq_cs16(raw: &[u8], conj: bool) -> Vec<F> {
+    let n = raw.len() / 4;
+    let mut x = Vec::with_capacity(2 * n);
+    let (mut mr, mut mi) = (0f64, 0f64);
+    let q_sign = if conj { -1.0 } else { 1.0 };
+    for s in raw.chunks_exact(4) {
+        let i = i16::from_le_bytes([s[0], s[1]]) as F;
+        let q = i16::from_le_bytes([s[2], s[3]]) as F * q_sign;
+        mr += i as f64;
+        mi += q as f64;
+        x.push(i);
+        x.push(q);
+    }
+    let nf = n.max(1) as f64;
+    let (mr, mi) = ((mr / nf) as F, (mi / nf) as F);
+    let mut power = 0f64;
+    for c in x.chunks_exact_mut(2) {
+        c[0] -= mr;
+        c[1] -= mi;
+        power += (c[0] * c[0] + c[1] * c[1]) as f64;
+    }
+    let rms = libm::sqrt(power / nf).max(1e-6);
+    let scale = (4.0 / rms) as F;
+    for v in &mut x {
+        *v *= scale;
+    }
+    x
+}
+
 /// Band-limited interpolation from fs to fs2 (always an upsampling here) with the polyphase table.
 /// shortcut: windowed sinc, not scipy's long Kaiser filter; the CRCs show it is good enough.
 fn resample(x: &[F], fs: f64, fs2: f64, t: &Tables) -> Vec<F> {
@@ -195,6 +226,7 @@ fn mix(x: &mut [F], f: f64, fs: f64) {
 }
 
 /// One subframe found in a capture.
+#[derive(Clone)]
 pub struct Subframe {
     pub nfft: usize,
     pub k: isize,
@@ -216,9 +248,17 @@ pub struct Subframe {
 
 impl Subframe {
     pub fn new(raw: &[u8], fs: u32, foff_hz: i32, conj: bool, t: &Tables) -> Self {
+        Self::from_iq(&iq(raw, conj), fs, foff_hz, conj, t)
+    }
+
+    pub fn new_cs16(raw: &[u8], fs: u32, foff_hz: i32, conj: bool, t: &Tables) -> Self {
+        Self::from_iq(&iq_cs16(raw, conj), fs, foff_hz, conj, t)
+    }
+
+    fn from_iq(raw_iq: &[F], fs: u32, foff_hz: i32, conj: bool, t: &Tables) -> Self {
         let nfft = if fs as f64 <= 7.68e6 { 512 } else if fs as f64 <= 15.36e6 { 1024 } else { 2048 };
         let fs2 = DF * nfft as f64;
-        let mut x = resample(&iq(raw, conj), fs as f64, fs2, t);
+        let mut x = resample(raw_iq, fs as f64, fs2, t);
         // channel subcarrier k sits at (k + 1/2)*DF - foff in capture baseband; shift to integer bins
         let k = libm::round((foff_hz as f64 - 0.5 * DF) / DF) as isize;
         mix(&mut x, foff_hz as f64 - 0.5 * DF - k as f64 * DF, fs2);
@@ -585,56 +625,196 @@ pub fn receive_sci(raw: &[u8], fs: u32, foff_hz: i32, t: &mut Tables) -> Option<
     receive_sci_at(raw, fs, foff_hz, t, false)
 }
 
+/// Same as `receive_sci`, taking little-endian `cs16` bytes directly without 4-bit quantization.
+pub fn receive_sci_cs16(raw: &[u8], fs: u32, foff_hz: i32, t: &mut Tables) -> Option<Sci> {
+    receive_scis_inner(raw, fs, foff_hz, t, false, true, 1).into_iter().next()
+}
+
+/// Like `receive_sci`, but continues searching uncovered occupied sub-channels in the same
+/// subframe to decode overlapping transmissions from multiple transmitters.
+pub fn receive_all_scis(raw: &[u8], fs: u32, foff_hz: i32, t: &mut Tables) -> Vec<Sci> {
+    receive_scis_inner(raw, fs, foff_hz, t, false, false, 5)
+}
+
+/// Multi-SCI search directly over little-endian `cs16` IQ bytes.
+pub fn receive_all_scis_cs16(raw: &[u8], fs: u32, foff_hz: i32, t: &mut Tables) -> Vec<Sci> {
+    receive_scis_inner(raw, fs, foff_hz, t, false, true, 5)
+}
+
 /// `receive_sci`; `gapfree`: an ESPsoup V2XC window (`Record::gapfree`), which opens 60 us before the burst's onset in
 /// the non-conjugated orientation, so only subframe starts within a symbol of that are searched. On the 2026-12-05
 /// drives 99% of V2XC decodes started there; searching only those took 10.0 ms per capture against 17.0 (Mac) and
 /// decoded 2,106 of 2,116 transport blocks.
 pub fn receive_sci_at(raw: &[u8], fs: u32, foff_hz: i32, t: &mut Tables, gapfree: bool) -> Option<Sci> {
+    receive_scis_inner(raw, fs, foff_hz, t, gapfree, false, 1).into_iter().next()
+}
+
+fn candidate_pscch_prbs(sources: &[usize], excluded: Option<&[bool; NRB]>) -> Vec<usize> {
+    let mut cand = alloc::collections::BTreeSet::new();
+    for &p in sources {
+        for d in -10isize..=2 {
+            let q = p as isize + d;
+            if q >= 0 && q < NRB as isize - 1 {
+                let qu = q as usize;
+                if excluded.is_none_or(|ex| !ex[qu] && !ex[qu + 1]) {
+                    cand.insert(qu);
+                }
+            }
+        }
+    }
+    if cand.is_empty() && excluded.is_none() {
+        cand.extend(0..NRB - 1);
+    }
+    cand.into_iter().collect()
+}
+
+fn mark_covered_prbs(sci: &Sci, covered: &mut [bool; NRB]) {
+    let m = sci.prb / SUBSIZE;
+    let f = sci_fields(&sci.sci);
+    let len = riv_decode(f[2]).map_or(1, |(_, l)| l);
+    let start = (m * SUBSIZE).min(NRB);
+    let end = ((m + len) * SUBSIZE).min(NRB);
+    for slot in &mut covered[start..end] {
+        *slot = true;
+    }
+}
+
+fn search_subframe(mut sf: Subframe, gapfree: bool, t: &mut Tables, max_scis: usize) -> Vec<Sci> {
+    let occupied = sf.occupied_prbs(t);
+    let prbs = candidate_pscch_prbs(&occupied, None);
+    let mut tops = Vec::new(); // score, prb, ncs, delta, t0
+    let mut smax = 0 as F;
+    let fs2 = 30.72e6 * sf.nfft as f64 / 2048.0;
+    for t0 in sf.alignments() {
+        if gapfree && !(-15.0..=135.0).contains(&(t0 as f64 / fs2 * 1e6)) {
+            continue; // window start + 60 us, +- one 71 us symbol
+        }
+        sf.set_t0(t0);
+        sf.prepare(&DMRS_SYMS, t); // DMRS-first: only these 4 symbols are needed for the search
+        if let Some(b) = find_pscch(&sf, &prbs, t) {
+            tops.push((b.0, b.1, b.2, b.3, t0));
+            smax = smax.max(b.0);
+        }
+    }
+    tops.sort_by(|p, q| q.0.partial_cmp(&p.0).unwrap_or(core::cmp::Ordering::Equal));
+    let mut first = None;
+    for (score, prb, ncs, delta, t0) in tops {
+        if score < 0.3 * smax {
+            break;
+        }
+        sf.set_t0(t0);
+        sf.prepare(&DATA_SYMS, t);
+        if let Some((sci, n_id_x)) = decode_pscch(&sf, prb, ncs, delta, t) {
+            first = Some(Sci { sf: sf.clone(), sci, n_id_x, prb, ncs: ncs * 3, delta, t0, score });
+            break;
+        }
+    }
+    let Some(first_sci) = first else {
+        return Vec::new();
+    };
+    let mut out = vec![first_sci];
+    if max_scis > 1 {
+        decode_additional_scis(&mut sf, &occupied, t, max_scis - 1, &mut out);
+    }
+    out
+}
+
+fn decode_additional_scis(
+    sf: &mut Subframe,
+    occupied: &[usize],
+    t: &mut Tables,
+    budget: usize,
+    out: &mut Vec<Sci>,
+) {
+    let mut covered = [false; NRB];
+    let mut tried = [false; NRB];
+    for sci in out.iter() {
+        mark_covered_prbs(sci, &mut covered);
+        tried[sci.prb] = true;
+    }
+    let per = (sf.nfft + 144 * sf.nfft / 2048) as isize;
+    let first_t0 = out[0].t0;
+    let alignments = sf.alignments();
+    let t0_cands: Vec<isize> = [first_t0, first_t0 - per, first_t0 + per]
+        .into_iter()
+        .filter(|t0| alignments.contains(t0))
+        .collect();
+
+    for _ in 0..budget {
+        let uncovered: Vec<usize> = occupied
+            .iter()
+            .copied()
+            .filter(|&p| p < NRB && !covered[p])
+            .collect();
+        if uncovered.is_empty() {
+            break;
+        }
+        let mut combined_excl = [false; NRB];
+        for i in 0..NRB {
+            combined_excl[i] = covered[i] || tried[i];
+        }
+        let rem_prbs = candidate_pscch_prbs(&uncovered, Some(&combined_excl));
+        if rem_prbs.is_empty() {
+            break;
+        }
+        let mut extra_tops = Vec::new();
+        for &t0 in &t0_cands {
+            sf.set_t0(t0);
+            sf.prepare(&DMRS_SYMS, t);
+            if let Some(b) = find_pscch(sf, &rem_prbs, t) {
+                extra_tops.push((b.0, b.1, b.2, b.3, t0));
+            }
+        }
+        extra_tops.sort_by(|p, q| q.0.partial_cmp(&p.0).unwrap_or(core::cmp::Ordering::Equal));
+        let mut found_one = false;
+        for (score, prb, ncs, delta, t0) in extra_tops {
+            if score < 0.20 {
+                break;
+            }
+            tried[prb] = true;
+            sf.set_t0(t0);
+            sf.prepare(&DATA_SYMS, t);
+            if let Some((sci, n_id_x)) = decode_pscch(sf, prb, ncs, delta, t) {
+                let is_dup = out.iter().any(|s| s.prb == prb && s.n_id_x == n_id_x && s.t0 == t0);
+                if !is_dup {
+                    let s = Sci { sf: sf.clone(), sci, n_id_x, prb, ncs: ncs * 3, delta, t0, score };
+                    mark_covered_prbs(&s, &mut covered);
+                    out.push(s);
+                    found_one = true;
+                    break;
+                }
+            }
+        }
+        if !found_one {
+            break;
+        }
+    }
+}
+
+fn receive_scis_inner(
+    raw: &[u8],
+    fs: u32,
+    foff_hz: i32,
+    t: &mut Tables,
+    gapfree: bool,
+    is_cs16: bool,
+    max_scis: usize,
+) -> Vec<Sci> {
     for conj in [false, true] {
         if gapfree && conj {
             break;
         }
-        let mut sf = Subframe::new(raw, fs, foff_hz, conj, t);
-        let mut cand = alloc::collections::BTreeSet::new();
-        for p in sf.occupied_prbs(t) {
-            for d in -10isize..=2 {
-                let q = p as isize + d;
-                if q >= 0 && q < NRB as isize - 1 {
-                    cand.insert(q as usize);
-                }
-            }
-        }
-        if cand.is_empty() {
-            cand.extend(0..NRB - 1);
-        }
-        let prbs: Vec<usize> = cand.into_iter().collect();
-        let mut tops = Vec::new(); // score, prb, ncs, delta, t0
-        let mut smax = 0 as F;
-        let fs2 = 30.72e6 * sf.nfft as f64 / 2048.0;
-        for t0 in sf.alignments() {
-            if gapfree && !(-15.0..=135.0).contains(&(t0 as f64 / fs2 * 1e6)) {
-                continue; // window start + 60 us, +- one 71 us symbol
-            }
-            sf.set_t0(t0);
-            sf.prepare(&DMRS_SYMS, t); // DMRS-first: only these 4 symbols are needed for the search
-            if let Some(b) = find_pscch(&sf, &prbs, t) {
-                tops.push((b.0, b.1, b.2, b.3, t0));
-                smax = smax.max(b.0);
-            }
-        }
-        tops.sort_by(|p, q| q.0.partial_cmp(&p.0).unwrap_or(core::cmp::Ordering::Equal));
-        for (score, prb, ncs, delta, t0) in tops {
-            if score < 0.3 * smax {
-                break;
-            }
-            sf.set_t0(t0);
-            sf.prepare(&DATA_SYMS, t);
-            if let Some((sci, n_id_x)) = decode_pscch(&sf, prb, ncs, delta, t) {
-                return Some(Sci { sf, sci, n_id_x, prb, ncs: ncs * 3, delta, t0, score });
-            }
+        let sf = if is_cs16 {
+            Subframe::new_cs16(raw, fs, foff_hz, conj, t)
+        } else {
+            Subframe::new(raw, fs, foff_hz, conj, t)
+        };
+        let scis = search_subframe(sf, gapfree, t, max_scis);
+        if !scis.is_empty() {
+            return scis;
         }
     }
-    None
+    Vec::new()
 }
 
 /// 36.213 14.1.1.4C: RIV -> (start sub-channel, length).

@@ -63,10 +63,18 @@ fn audit_cap(d: &mut Decoder, r: &cv2x::Record, part: &mut Part, harq: bool, for
     // GAPFREE=1: treat every 20 MS/s record as V2XC, for recordings made before the firmware marked them
     let gf = r.gapfree || (force_gapfree && r.sample_rate == 20_000_000);
     let tb = if harq {
-        let mut cache = cache.lock().unwrap();
-        let tb = d.decode_tb_combining(&r.iq, r.sample_rate, r.foff_hz, r.uptime_us as i64, gf, &mut cache);
-        part.combined += cache.combined;
-        tb
+        match d.decode_tb_attempt(&r.iq, r.sample_rate, r.foff_hz, r.uptime_us as i64, gf) {
+            Some(Ok(tb)) => Some(tb),
+            Some(Err(c)) => {
+                let pair = cache.lock().unwrap().pair(c);
+                pair.and_then(|(a, b)| {
+                    let tb = cv2x::combine(&a, &b)?;
+                    part.combined += 1;
+                    Some(tb)
+                })
+            }
+            None => None,
+        }
     } else {
         d.decode_tb(&r.iq, r.sample_rate, r.foff_hz, gf)
     };
