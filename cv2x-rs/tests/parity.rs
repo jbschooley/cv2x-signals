@@ -228,3 +228,25 @@ fn multi_sci_decodes_both_superimposed_subchannels() {
     assert!(tbs.contains(&tba), "missing first TB in multi-SCI output");
     assert!(tbs.contains(&tbb), "missing second TB in multi-SCI output");
 }
+
+/// Real MT7921 20 MS/s burst fixture decodes via `Decoder::decode_all_cs16_attempts` to SPAT 6436.
+#[test]
+fn mt7921_burst_fixture_decodes_spat_6436() {
+    let cs16 = fs::read(format!("{FIX}mt7921_burst_20m.cs16")).unwrap();
+    let mut d = Decoder::new();
+    assert!(d.decode_all_cs16_attempts(&cs16[..252], 20_000_000, 0).is_empty());
+    assert!(d.decode_all_cs16_attempts(&cs16[..258], 20_000_000, 0).is_empty());
+    assert!(d.decode_all_cs16_attempts(&cs16, 500_000, 0).is_empty());
+    let attempts = d.decode_all_cs16_attempts(&cs16, 20_000_000, 123_456);
+    assert!(!attempts.is_empty(), "expected at least one decoded SCI attempt");
+    let msgs: Vec<l2::Message> = attempts
+        .into_iter()
+        .filter_map(Result::ok)
+        .filter_map(|tb| l2::decode(&tb, 2026).ok())
+        .flatten()
+        .collect();
+    assert!(
+        msgs.iter().any(|m| matches!(m, l2::Message::Spat(s) if s.id == 6436)),
+        "expected SPAT:6436, got {msgs:?}"
+    );
+}

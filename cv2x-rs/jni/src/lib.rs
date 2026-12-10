@@ -1,4 +1,4 @@
-//! JNI entry point for the Android app: `dev.local.v2xcapture.RustDecoder.decode`.
+//! JNI entry points for the Android app: `dev.local.v2xcapture.RustDecoder.decode` and `decodeCs16`.
 use std::cell::RefCell;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::Mutex;
@@ -18,6 +18,23 @@ static HARQ: Mutex<Option<cv2x::HarqCache>> = Mutex::new(None);
 // Stateful RLC UM 5-bit SN segment buffer for messages split across consecutive subframes.
 static RLC: Mutex<Option<cv2x::l2::RlcReassembler>> = Mutex::new(None);
 
+fn resolve_tb(attempt: Result<Vec<u8>, cv2x::phy::SoftCopy>) -> Option<Vec<u8>> {
+    match attempt {
+        Ok(tb) => Some(tb),
+        Err(c) => {
+            let pair = HARQ.lock().ok()?.get_or_insert_with(Default::default).pair(c);
+            let (a, b) = pair?;
+            cv2x::combine(&a, &b)
+        }
+    }
+}
+
+fn messages_to_jstring(env: JNIEnv, msgs: Option<Vec<cv2x::Message>>) -> jstring {
+    let Some(msgs) = msgs else { return std::ptr::null_mut() };
+    let json = format!("[{}]", msgs.iter().map(|m| m.to_json()).collect::<Vec<_>>().join(","));
+    env.new_string(json).map(|s| s.into_raw()).unwrap_or(std::ptr::null_mut())
+}
+
 /// One ITSQ capture's samples -> null when no transport block decodes, else a JSON array (possibly
 /// empty: a block that isn't SPaT/MAP) of `{"map":…}` / `{"spat":…}` objects. `uptime_us`: the ITSQ header's capture
 /// time, for combining a transmission that fails alone with its retransmission. `gapfree`: an ESPsoup V2XC window.
@@ -34,19 +51,41 @@ pub extern "system" fn Java_dev_local_v2xcapture_RustDecoder_decode(
 ) -> jstring {
     let Ok(bytes) = env.convert_byte_array(&iq) else { return std::ptr::null_mut() };
     let msgs = catch_unwind(AssertUnwindSafe(|| {
-        let tb = match DECODER.with(|d| d.borrow_mut().decode_tb_attempt(&bytes, sample_rate as u32, foff_hz, uptime_us, gapfree != 0))? {
-            Ok(tb) => tb,
-            Err(c) => {
-                let pair = HARQ.lock().ok()?.get_or_insert_with(Default::default).pair(c);
-                let (a, b) = pair?;
-                cv2x::combine(&a, &b)?
-            }
-        };
+        let attempt = DECODER.with(|d| d.borrow_mut().decode_tb_attempt(&bytes, sample_rate as u32, foff_hz, uptime_us, gapfree != 0))?;
+        let tb = resolve_tb(attempt)?;
         let decoded = RLC.lock().ok()?.get_or_insert_with(Default::default).feed(&tb, uptime_us, year);
         Some(decoded.unwrap_or_default())
     }))
     .unwrap_or(None);
-    let Some(msgs) = msgs else { return std::ptr::null_mut() };
-    let json = format!("[{}]", msgs.iter().map(|m| m.to_json()).collect::<Vec<_>>().join(","));
-    env.new_string(json).map(|s| s.into_raw()).unwrap_or(std::ptr::null_mut())
+    messages_to_jstring(env, msgs)
+}
+
+/// One `cs16` IQ burst -> null when zero transport blocks decode, else a JSON array of `{"map":…}` / `{"spat":…}` objects.
+#[no_mangle]
+pub extern "system" fn Java_dev_local_v2xcapture_RustDecoder_decodeCs16(
+    env: JNIEnv,
+    _class: JClass,
+    cs16: JByteArray,
+    sample_rate: jint,
+    year: jint,
+    uptime_us: jlong,
+) -> jstring {
+    let Ok(bytes) = env.convert_byte_array(&cs16) else { return std::ptr::null_mut() };
+    let msgs = catch_unwind(AssertUnwindSafe(|| {
+        let attempts = DECODER.with(|d| d.borrow_mut().decode_all_cs16_attempts(&bytes, sample_rate as u32, uptime_us));
+        let mut decoded_any = false;
+        let mut out = Vec::new();
+        for attempt in attempts {
+            if let Some(tb) = resolve_tb(attempt) {
+                decoded_any = true;
+                let mut rlc = RLC.lock().ok()?;
+                if let Ok(mut decoded) = rlc.get_or_insert_with(Default::default).feed(&tb, uptime_us, year) {
+                    out.append(&mut decoded);
+                }
+            }
+        }
+        decoded_any.then_some(out)
+    }))
+    .unwrap_or(None);
+    messages_to_jstring(env, msgs)
 }

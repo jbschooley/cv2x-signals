@@ -31,11 +31,15 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.ParcelUuid;
+import android.view.View;
 import android.view.WindowManager;
+import android.widget.AdapterView;
+import android.widget.ArrayAdapter;
 import android.widget.Button;
 import android.widget.CheckBox;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
+import android.widget.Spinner;
 import android.widget.TextView;
 import java.io.File;
 import java.io.FileOutputStream;
@@ -69,15 +73,18 @@ public class MainActivity extends Activity {
     private static final String[] PERMS = {
             Manifest.permission.BLUETOOTH_SCAN, Manifest.permission.BLUETOOTH_CONNECT,
             Manifest.permission.ACCESS_FINE_LOCATION};
-    private static final List<String> SHOWN_STATS = List.of("cvhit", "cvq", "cvtx", "cvdec", "cvsnr", "cvlevel", "cvfloor");
+    private static final List<String> SHOWN_STATS = List.of(
+            "cvhit", "cvq", "cvtx", "cvdec", "cvsnr", "cvlevel", "cvfloor",
+            "bursts", "cp_rej", "scan_us", "cp_us", "drain_us", "ovr", "floor");
 
     private final Handler ui = new Handler(Looper.getMainLooper());
     private static final String USB_PERMISSION = "dev.local.v2xcapture.USB_PERMISSION";
     private TextView status;
     private Button toggle;
     private CheckBox useUsb, rotateModes;
+    private Spinner mt7921Preset;
     private UsbManager usb;
-    private UsbLink usbLink; // UI thread only
+    private ReceiverLink usbLink; // UI thread only
     private final Runnable usbRetry = this::connectUsb;
     private boolean ble; // BLE scanning this session (off when Bluetooth is off and USB is used)
 
@@ -92,15 +99,16 @@ public class MainActivity extends Activity {
     private final Map<String, Receiver> receivers = Collections.synchronizedMap(new TreeMap<>());
 
     /** One connected (or reconnecting) receiver and its files. */
-    private final class Receiver implements UsbLink.Sink {
+    private final class Receiver implements UsbLink.Sink, Mt7921Link.Sink {
         final String addr;
         final File dir;
         final ItsqParser parser = new ItsqParser();
         BluetoothGatt gatt;
-        OutputStream raw;
-        PrintWriter records, stats;
+        OutputStream raw, mt7921Cs16;
+        PrintWriter records, stats, mt7921WinCsv;
         volatile String state = "connecting";
-        long count, gaps, lastSeq = -1, bytes;
+        long count, gaps, lastSeq = -1, bytes, mt7921CursorSamples;
+        byte[] zeroPad;
         String lastStats = "";
 
         Receiver(String addr) throws IOException {
@@ -120,7 +128,17 @@ public class MainActivity extends Activity {
             return w;
         }
 
-        UsbLink link; // set for the USB receiver while its link runs; the link closes us when done
+        ReceiverLink link; // set for the USB receiver while its link runs; the link closes us when done
+
+        private void writeRecordRow(long seq, double uptimeS, int mhz, long sampleRate, long samples, long rawOffset) {
+            Location fix = lastFix;
+            records.printf(Locale.US, "%s,%d,%.6f,%d,%d,%d,%d,%s,%s,%s,%s%n",
+                    Instant.now(), seq, uptimeS, mhz, sampleRate, samples, rawOffset,
+                    fix == null ? "" : String.format(Locale.US, "%.6f", fix.getLatitude()),
+                    fix == null ? "" : String.format(Locale.US, "%.6f", fix.getLongitude()),
+                    fix == null ? "" : String.format(Locale.US, "%.0f", fix.getAccuracy()),
+                    fix == null ? "" : String.format(Locale.US, "%.1f", fix.getSpeed()));
+        }
 
         @Override
         public synchronized int onData(byte[] value) {
@@ -133,22 +151,55 @@ public class MainActivity extends Activity {
                 return 0;
             }
             bytes += value.length;
-            Location fix = lastFix;
             List<ItsqParser.Record> done = parser.feed(value);
             for (ItsqParser.Record r : done) {
                 LiveDecoder.offer(r); // decoded only while the drive view is in phone mode
                 if (lastSeq >= 0 && r.seq != lastSeq + 1) gaps++;
                 lastSeq = r.seq;
                 count++;
-                records.printf(Locale.US, "%s,%d,%.6f,%d,%d,%d,%d,%s,%s,%s,%s%n",
-                        Instant.now(), r.seq, r.uptimeUs / 1e6, r.mhz, r.sampleRate, r.samples, r.streamOffset,
-                        fix == null ? "" : String.format(Locale.US, "%.6f", fix.getLatitude()),
-                        fix == null ? "" : String.format(Locale.US, "%.6f", fix.getLongitude()),
-                        fix == null ? "" : String.format(Locale.US, "%.0f", fix.getAccuracy()),
-                        fix == null ? "" : String.format(Locale.US, "%.1f", fix.getSpeed()));
+                writeRecordRow(r.seq, r.uptimeUs / 1e6, r.mhz, r.sampleRate, r.samples, r.streamOffset);
             }
             records.flush();
             return done.size();
+        }
+
+        @Override
+        public synchronized void onMt7921Burst(byte[] cs16, int samples, int rate, int burstId, long triggerUs,
+                                               long winEnergy, long noiseFloor, int flags, int cpScoreQ8, int cs8Shift) {
+            if (records == null) return;
+            LiveDecoder.offerCs16(cs16, rate, triggerUs);
+            int padSamples = (rate / 1000) * 8 / 5;
+            int padBytes = padSamples * 4;
+            int keepBytes = Math.max(0, Math.min(cs16.length, Math.min(samples * 4, padBytes)));
+            try {
+                if (mt7921Cs16 == null) {
+                    File f = new File(dir, "mt7921.cs16");
+                    if (mt7921CursorSamples == 0 && f.exists()) mt7921CursorSamples = f.length() / 4L;
+                    mt7921Cs16 = new FileOutputStream(f, true);
+                    mt7921WinCsv = writer("mt7921.cs16.windows.csv", "sample,cp_peak,cp_contrast");
+                }
+                mt7921Cs16.write(cs16, 0, keepBytes);
+                int rem = padBytes - keepBytes;
+                if (rem > 0) {
+                    if (zeroPad == null || zeroPad.length < rem) zeroPad = new byte[rem];
+                    mt7921Cs16.write(zeroPad, 0, rem);
+                }
+                mt7921Cs16.flush();
+                double ratio = noiseFloor != 0 ? (double) winEnergy / (double) noiseFloor : 0.0;
+                mt7921WinCsv.printf(Locale.US, "%d,%.4f,%.4f%n", mt7921CursorSamples, ratio, ratio - 1.0);
+                mt7921WinCsv.flush();
+            } catch (IOException e) {
+                state = "write failed: " + e.getMessage();
+                return;
+            }
+            bytes += keepBytes;
+            long seq = Integer.toUnsignedLong(burstId);
+            if (lastSeq >= 0 && seq != lastSeq + 1) gaps++;
+            lastSeq = seq;
+            count++;
+            writeRecordRow(seq, triggerUs / 1e6, 5915, rate, samples, mt7921CursorSamples * 4L);
+            records.flush();
+            mt7921CursorSamples += padSamples;
         }
 
         @Override
@@ -188,10 +239,12 @@ public class MainActivity extends Activity {
             if (gatt != null) try { gatt.close(); } catch (SecurityException ignored) { }
             gatt = null;
             try { if (raw != null) raw.close(); } catch (IOException ignored) { }
+            try { if (mt7921Cs16 != null) mt7921Cs16.close(); } catch (IOException ignored) { }
             if (records != null) records.close();
             if (stats != null) stats.close();
-            raw = null;
-            records = stats = null;
+            if (mt7921WinCsv != null) mt7921WinCsv.close();
+            raw = mt7921Cs16 = null;
+            records = stats = mt7921WinCsv = null;
         }
     }
 
@@ -222,18 +275,35 @@ public class MainActivity extends Activity {
         ScrollView scroll = new ScrollView(this);
         scroll.addView(status);
         useUsb = new CheckBox(this);
-        useUsb.setText("USB receiver (ESPsoup ESP32-C5 on USB-C)");
+        useUsb.setText("USB receiver (MT7921 stick or ESP32-C5 on USB-C)");
         useUsb.setChecked(true);
         rotateModes = new CheckBox(this);
         rotateModes.setText("Test: alternate capture modes every 30 s (V2XRX D1, gap-free V2XC)");
         rotateModes.setChecked(getPreferences(MODE_PRIVATE).getBoolean("rotateModes2", false));
         rotateModes.setOnCheckedChangeListener((box, on) -> getPreferences(MODE_PRIVATE).edit().putBoolean("rotateModes2", on).apply());
+        mt7921Preset = new Spinner(this);
+        mt7921Preset.setAdapter(new ArrayAdapter<>(this, android.R.layout.simple_spinner_dropdown_item, Mt7921Link.Preset.values()));
+        String savedPreset = getPreferences(MODE_PRIVATE).getString("mt7921Preset", Mt7921Link.Preset.GATE2_CP48.name());
+        Mt7921Link.Preset initialPreset = Mt7921Link.Preset.GATE2_CP48;
+        try { initialPreset = Mt7921Link.Preset.valueOf(savedPreset); } catch (IllegalArgumentException ignored) { }
+        mt7921Preset.setSelection(initialPreset.ordinal());
+        mt7921Preset.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
+            @Override
+            public void onItemSelected(AdapterView<?> parent, View view, int pos, long id) {
+                Mt7921Link.Preset p = (Mt7921Link.Preset) parent.getItemAtPosition(pos);
+                getPreferences(MODE_PRIVATE).edit().putString("mt7921Preset", p.name()).apply();
+            }
+
+            @Override
+            public void onNothingSelected(AdapterView<?> parent) { }
+        });
         Button intersections = new Button(this);
         intersections.setText("Drive view");
         intersections.setOnClickListener(v -> startActivity(new android.content.Intent(this, IntersectionsActivity.class)));
         col.addView(toggle);
         col.addView(useUsb);
         col.addView(rotateModes);
+        col.addView(mt7921Preset);
         col.addView(intersections);
         col.addView(scroll);
         setContentView(col);
@@ -303,11 +373,18 @@ public class MainActivity extends Activity {
 
     // ── USB ──────────────────────────────────────────────────────────────
 
+    private static boolean isUsbReceiver(UsbDevice d) {
+        return UsbLink.isReceiver(d) || Mt7921Link.isReceiver(d);
+    }
+
     /** Start the USB receiver if one is plugged in, asking for permission first if needed. */
     private void connectUsb() {
-        if (!recording || usbLink != null) return;
+        if (!recording || usbLink != null || usb == null) return;
         UsbDevice dev = null;
-        for (UsbDevice d : usb.getDeviceList().values()) if (UsbLink.isReceiver(d)) dev = d;
+        for (UsbDevice d : usb.getDeviceList().values()) {
+            if (Mt7921Link.isReceiver(d)) { dev = d; break; }
+            if (dev == null && UsbLink.isReceiver(d)) dev = d;
+        }
         if (dev == null) return;
         if (!usb.hasPermission(dev)) {
             Intent i = new Intent(USB_PERMISSION).setPackage(getPackageName());
@@ -323,12 +400,26 @@ public class MainActivity extends Activity {
                 setNote("cannot open files for usb: " + e.getMessage());
                 return;
             }
-            if (old != null) { r.count = old.count; r.gaps = old.gaps; r.lastSeq = old.lastSeq; r.bytes = old.bytes; }
+            if (old != null) {
+                r.count = old.count;
+                r.gaps = old.gaps;
+                r.lastSeq = old.lastSeq;
+                r.bytes = old.bytes;
+                r.mt7921CursorSamples = old.mt7921CursorSamples;
+            }
             receivers.put("usb", r);
         }
-        r.state = "opening USB";
-        usbLink = r.link = new UsbLink(usb, dev, r, rotateModes.isChecked() ? UsbLink.TEST_MODES : new String[]{"V2XC"});
-        usbLink.start();
+        ReceiverLink l;
+        if (Mt7921Link.isReceiver(dev)) {
+            Mt7921Link.Preset preset = (Mt7921Link.Preset) mt7921Preset.getSelectedItem();
+            r.state = "opening MT7921";
+            l = new Mt7921Link(usb, dev, r, preset);
+        } else {
+            r.state = "opening USB";
+            l = new UsbLink(usb, dev, r, rotateModes.isChecked() ? UsbLink.TEST_MODES : new String[]{"V2XC"});
+        }
+        usbLink = r.link = l;
+        l.start();
         render();
     }
 
@@ -336,9 +427,9 @@ public class MainActivity extends Activity {
         @Override
         public void onReceive(Context c, Intent i) {
             UsbDevice dev = i.getParcelableExtra(UsbManager.EXTRA_DEVICE, UsbDevice.class);
-            if (!UsbLink.isReceiver(dev)) return;
+            if (!isUsbReceiver(dev)) return;
             if (UsbManager.ACTION_USB_DEVICE_DETACHED.equals(i.getAction())) {
-                if (usbLink != null && usbLink.device.equals(dev)) usbLink.detach(); // files closed by the link
+                if (usbLink != null && dev.equals(usbLink.getDevice())) usbLink.detach(); // files closed by the link
             } else if (USB_PERMISSION.equals(i.getAction()) && !i.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false)) {
                 setNote("USB permission denied");
             } else if (recording && useUsb.isChecked()) {
@@ -517,8 +608,11 @@ public class MainActivity extends Activity {
         }
         sb.append(String.format(Locale.US, "%nfiles%n%s%n%nClose the V2X2MAP app first: each receiver only serves one connection.",
                 sessionDir == null ? "-" : sessionDir.getAbsolutePath()));
-        if (!recording && useUsb.isChecked()) {
-            for (UsbDevice d : usb.getDeviceList().values()) if (UsbLink.isReceiver(d)) sb.append("\n\nUSB receiver plugged in.");
+        if (!recording && useUsb.isChecked() && usb != null) {
+            for (UsbDevice d : usb.getDeviceList().values()) {
+                if (Mt7921Link.isReceiver(d)) sb.append("\n\nMT7921 USB receiver plugged in.");
+                else if (UsbLink.isReceiver(d)) sb.append("\n\nESP32-C5 USB receiver plugged in.");
+            }
         }
         status.setText(sb.toString());
     }

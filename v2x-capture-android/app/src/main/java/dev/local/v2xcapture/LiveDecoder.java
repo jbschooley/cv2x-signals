@@ -69,19 +69,40 @@ final class LiveDecoder {
 
     /** Called for every capture record while recording; ignored unless the drive view is in phone mode. */
     static void offer(ItsqParser.Record rec) {
+        submit(() -> decode(rec));
+    }
+
+    /** Called for every MT7921 cs16 burst while recording; ignored unless the drive view is in phone mode. */
+    static void offerCs16(byte[] cs16, int sampleRate, long uptimeUs) {
+        if (cs16 == null) return;
+        submit(() -> decodeCs16(cs16, sampleRate, uptimeUs));
+    }
+
+    private static void submit(Runnable task) {
         ThreadPoolExecutor p;
         synchronized (LiveDecoder.class) { p = pool; }
         if (p == null) return;
         captures.incrementAndGet();
         try {
-            p.execute(() -> decode(rec));
+            p.execute(task);
         } catch (java.util.concurrent.RejectedExecutionException ignored) { } // stopped meanwhile
     }
 
     private static void decode(ItsqParser.Record rec) {
         int year = java.time.Year.now(java.time.ZoneOffset.UTC).getValue();
-        List<JSONObject> msgs = RustDecoder.AVAILABLE ? decodeRust(rec, year) : null; // no native library: nothing decodes
-        if (msgs == null) return;
+        List<JSONObject> msgs = RustDecoder.AVAILABLE ? parseRustJson(
+                RustDecoder.decode(rec.iq, (int) rec.sampleRate, rec.foffHz, year, rec.uptimeUs, rec.gapFree)) : null;
+        if (msgs != null) emitMessages(msgs);
+    }
+
+    private static void decodeCs16(byte[] cs16, int sampleRate, long uptimeUs) {
+        int year = java.time.Year.now(java.time.ZoneOffset.UTC).getValue();
+        List<JSONObject> msgs = RustDecoder.AVAILABLE ? parseRustJson(
+                RustDecoder.decodeCs16(cs16, sampleRate, year, uptimeUs)) : null;
+        if (msgs != null) emitMessages(msgs);
+    }
+
+    private static void emitMessages(List<JSONObject> msgs) {
         for (JSONObject o : msgs) {
             synchronized (LiveDecoder.class) {
                 if (listener == null) return;
@@ -102,9 +123,8 @@ final class LiveDecoder {
         }
     }
 
-    /** The shared Rust decoder: null when nothing decoded or on error. */
-    private static List<JSONObject> decodeRust(ItsqParser.Record rec, int year) {
-        String json = RustDecoder.decode(rec.iq, (int) rec.sampleRate, rec.foffHz, year, rec.uptimeUs, rec.gapFree);
+    /** Parse the JSON array returned by RustDecoder; null when nothing decoded or on error. */
+    private static List<JSONObject> parseRustJson(String json) {
         if (json == null) return null;
         decoded.incrementAndGet();
         try {

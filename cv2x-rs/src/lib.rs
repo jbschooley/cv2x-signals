@@ -162,6 +162,28 @@ impl Decoder {
             }
         }
     }
+
+    /// Decode all SCIs/PSSCH transport blocks in a little-endian `cs16` burst, keeping soft values
+    /// for HARQ combining when a transport block fails alone.
+    pub fn decode_all_cs16_attempts(
+        &mut self,
+        cs16: &[u8],
+        sample_rate: u32,
+        t_us: i64,
+    ) -> alloc::vec::Vec<Result<alloc::vec::Vec<u8>, phy::SoftCopy>> {
+        if cs16.len() < 256 || cs16.len() % 4 != 0 || !(1_000_000..=40_000_000).contains(&sample_rate) {
+            return alloc::vec::Vec::new();
+        }
+        let mut out = alloc::vec::Vec::new();
+        for mut sci in phy::receive_all_scis_cs16(cs16, sample_rate, 0, &mut self.tables) {
+            if let Some(tb) = phy::decode_pssch(&mut sci, &mut self.tables) {
+                out.push(Ok(tb));
+            } else if let Some(soft) = phy::pssch_soft(&mut sci, &mut self.tables, t_us) {
+                out.push(Err(soft));
+            }
+        }
+        out
+    }
 }
 
 impl Default for Decoder {

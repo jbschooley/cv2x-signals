@@ -1,5 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- ESP32-C5 native USB Serial/JTAG (ESPsoup receiver firmware) -->
+<!-- ESP32-C5 native USB Serial/JTAG (ESPsoup receiver firmware) and MT7961/MT7921 SDR sticks -->
 <resources>
     <usb-device vendor-id="12346" product-id="4097" />
+    <usb-device vendor-id="3725" product-id="31073" />
+    <usb-device vendor-id="13684" product-id="25105" />
 </resources>

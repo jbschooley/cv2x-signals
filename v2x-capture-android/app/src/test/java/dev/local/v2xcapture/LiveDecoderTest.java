@@ -32,4 +32,24 @@ public class LiveDecoderTest {
                 LiveDecoder.captures.get(), LiveDecoder.decoded.get(), LiveDecoder.dropped.get(), spat);
         assertTrue(spat >= 7); // 8 RSU SPaT captures in the fixture, one may be dropped if the pool is behind
     }
+
+    @Test
+    public void cs16BurstBecomesSpat() throws Exception {
+        Assume.assumeTrue(RustDecoder.AVAILABLE); // needs cv2x-rs/jni built for this host
+        byte[] cs16;
+        try (InputStream in = getClass().getResourceAsStream("/mt7921_burst_20m.cs16")) { cs16 = in.readAllBytes(); }
+        List<JSONObject> got = new CopyOnWriteArrayList<>();
+        File maps = File.createTempFile("maps", ".json");
+        Object view = new Object();
+        LiveDecoder.start(view, maps, got::add);
+        LiveDecoder.offerCs16(cs16, 20_000_000, 123_456L);
+        long until = System.currentTimeMillis() + 10000;
+        while (System.currentTimeMillis() < until && got.stream().noneMatch(o -> o.has("spat"))) {
+            Thread.sleep(25);
+        }
+        LiveDecoder.stop(view);
+        assertTrue("expected SPAT:6436 in " + got,
+                got.stream().anyMatch(o -> o.has("spat") && o.optJSONObject("spat") != null
+                        && o.optJSONObject("spat").optInt("id") == 6436));
+    }
 }

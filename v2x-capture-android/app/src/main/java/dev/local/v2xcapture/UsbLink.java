@@ -18,7 +18,7 @@ import java.util.List;
  * and on stop() sends "STOP" and waits up to 4 s for the board's "END V2XRX ..." counters line.
  * Same host logic as esp32-capture/capture.py --espsoup.
  */
-final class UsbLink extends Thread {
+final class UsbLink extends Thread implements ReceiverLink {
     private static final String TAG = "UsbLink";
     static final int VID = 0x303A, PID = 0x1001; // Espressif USB Serial/JTAG
 
@@ -58,11 +58,16 @@ final class UsbLink extends Thread {
 
     static boolean isReceiver(UsbDevice d) { return d != null && d.getVendorId() == VID && d.getProductId() == PID; }
 
+    @Override
+    public UsbDevice getDevice() { return device; }
+
     /** Send STOP, record the END line, then close (all on the link thread). */
-    void requestStop() { stopRequested = true; }
+    @Override
+    public void requestStop() { stopRequested = true; }
 
     /** The board is gone: close at once, nothing to send. */
-    void detach() { detached = true; }
+    @Override
+    public void detach() { detached = true; }
 
     @Override
     public void run() {

@@ -1,0 +1,119 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+usage() {
+    cat <<'EOF'
+Usage: android-build [--install] [-h|--help]
+
+Build host and Android arm64-v8a JNI libraries (cv2x_jni, birriasdr_jni),
+run Android unit tests (testDebugUnitTest), and assemble app-debug.apk.
+
+Options:
+  --install    Install app-debug.apk onto a connected device via adb install -r
+  -h, --help   Show this help message and exit
+EOF
+}
+
+INSTALL=0
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --install)
+            INSTALL=1
+            shift
+            ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        *)
+            echo "Unknown option: $1" >&2
+            usage >&2
+            exit 2
+            ;;
+    esac
+done
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+NDK="${NDK:-/opt/homebrew/share/android-commandlinetools/ndk/28.1.13356709}"
+TOOLCHAIN="${NDK}/toolchains/llvm/prebuilt/darwin-x86_64/bin"
+CC="${CC:-${TOOLCHAIN}/aarch64-linux-android33-clang}"
+STRIP="${STRIP:-${TOOLCHAIN}/llvm-strip}"
+export JAVA_HOME="${JAVA_HOME:-/opt/homebrew/opt/openjdk@21/libexec/openjdk.jdk/Contents/Home}"
+export ANDROID_HOME="${ANDROID_HOME:-/opt/homebrew/share/android-commandlinetools}"
+ADB="${ADB:-${ANDROID_HOME}/platform-tools/adb}"
+
+CV2X_JNI="${ROOT}/cv2x-rs/jni"
+BIRRIA="${ROOT}/mt7921-gate/birriasdr"
+ANDROID_DIR="${ROOT}/v2x-capture-android"
+JNILIBS="${ANDROID_DIR}/app/src/main/jniLibs/arm64-v8a"
+mkdir -p "${JNILIBS}"
+
+echo "==> Building host libcv2x_jni.dylib"
+cargo build --manifest-path "${CV2X_JNI}/Cargo.toml" --release
+
+echo "==> Building Android arm64-v8a libcv2x_jni.so"
+CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="${CC}" \
+    cargo build --manifest-path "${CV2X_JNI}/Cargo.toml" --release --target aarch64-linux-android
+cp "${CV2X_JNI}/target/aarch64-linux-android/release/libcv2x_jni.so" "${JNILIBS}/libcv2x_jni.so"
+if [[ -x "${STRIP}" ]]; then
+    "${STRIP}" "${JNILIBS}/libcv2x_jni.so"
+fi
+
+echo "==> Building Android arm64-v8a libbirriasdr_jni.so"
+shopt -s nullglob
+ANDROID_SRCS=("${BIRRIA}/src/android/"*.c)
+shopt -u nullglob
+if [[ ${#ANDROID_SRCS[@]} -eq 0 ]]; then
+    echo "Error: no C sources found in ${BIRRIA}/src/android/" >&2
+    exit 1
+fi
+
+BIRRIA_SRCS=(
+    "${BIRRIA}/src/device.c"
+    "${BIRRIA}/src/io.c"
+    "${BIRRIA}/src/stream.c"
+    "${BIRRIA}/src/chips/mt7921_boot.c"
+    "${BIRRIA}/src/chips/mt7921_rf.c"
+    "${BIRRIA}/src/chips/mt7921_tune.c"
+    "${BIRRIA}/src/chips/mt7921_gain.c"
+    "${BIRRIA}/src/chips/mt7921_capture.c"
+    "${BIRRIA}/src/chips/mt7921_filter.c"
+    "${BIRRIA}/src/chips/mt7921_frame.c"
+    "${BIRRIA}/src/chips/mt7925.c"
+)
+if ! grep -Eq '^[[:alpha:]_][^;]*\bbs_usb_discover[[:space:]]*\(' "${ANDROID_SRCS[@]}"; then
+    BIRRIA_SRCS+=("${BIRRIA}/src/usb.c")
+fi
+if ! grep -Eq '^[[:alpha:]_][^;]*\bbs_reader_create[[:space:]]*\(' "${ANDROID_SRCS[@]}"; then
+    BIRRIA_SRCS+=("${BIRRIA}/src/usb_stream.c")
+fi
+BIRRIA_SRCS+=("${ANDROID_SRCS[@]}")
+
+"${CC}" \
+    -shared -fPIC -O2 -std=c11 -D_POSIX_C_SOURCE=200809L -DBIRRIASDR_ANDROID_USBFS \
+    -Wall -Wextra -Wpedantic -Werror \
+    -I"${BIRRIA}/src/android" \
+    -I"${BIRRIA}/include" \
+    -I"${BIRRIA}/src" \
+    -I"${BIRRIA}/src/chips" \
+    "${BIRRIA_SRCS[@]}" \
+    -llog -lm -pthread \
+    -o "${JNILIBS}/libbirriasdr_jni.so"
+if [[ -x "${STRIP}" ]]; then
+    "${STRIP}" "${JNILIBS}/libbirriasdr_jni.so"
+fi
+
+echo "==> Running Gradle unit tests and assembling debug APK"
+"${ANDROID_DIR}/gradlew" -p "${ANDROID_DIR}" testDebugUnitTest assembleDebug
+
+APK="${ANDROID_DIR}/app/build/outputs/apk/debug/app-debug.apk"
+echo "==> Built ${APK}"
+
+if [[ "${INSTALL}" -eq 1 ]]; then
+    echo "==> Installing APK via adb"
+    if [[ -x "${ADB}" ]]; then
+        "${ADB}" install -r "${APK}"
+    else
+        adb install -r "${APK}"
+    fi
+fi
