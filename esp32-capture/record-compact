@@ -1,17 +1,45 @@
 #!/usr/bin/env python3
 import os
+import shutil
 import signal
 import subprocess
 import sys
 from pathlib import Path
 
 compact = Path(__file__).resolve().parents[1] / 'cv2x-rs/target/release/examples/drive_compact'
-producer_bin = os.environ.get('BIRRIA_RX_PIPE', 'birria_rx_pipe')
-if len(sys.argv) != 6:
-    sys.exit('expected --frequency HZ --rate SPS OUTPUT')
-freq_flag, freq, rate_flag, rate, output = sys.argv[1:]
-if (freq_flag, rate_flag) != ('--frequency', '--rate'):
-    sys.exit('expected --frequency HZ --rate SPS OUTPUT')
+producer_bin = os.environ.get('BIRRIA_RX_PIPE') or (
+    'mt7921_rx' if shutil.which('mt7921_rx') else 'birria_rx_pipe'
+)
+args = sys.argv[1:]
+if len(args) < 5 or args[-1].startswith('-'):
+    sys.exit('expected --frequency HZ --rate SPS [OPTIONS...] OUTPUT')
+output = args[-1]
+rest = args[:-1]
+freq = None
+rate = None
+extra = []
+i = 0
+while i < len(rest):
+    a = rest[i]
+    if a == '--frequency':
+        if i + 1 >= len(rest):
+            sys.exit('expected --frequency HZ --rate SPS [OPTIONS...] OUTPUT')
+        freq = rest[i + 1]
+        i += 2
+    elif a == '--rate':
+        if i + 1 >= len(rest):
+            sys.exit('expected --frequency HZ --rate SPS [OPTIONS...] OUTPUT')
+        rate = rest[i + 1]
+        i += 2
+    else:
+        extra.append(a)
+        i += 1
+if freq is None or rate is None:
+    sys.exit('expected --frequency HZ --rate SPS [OPTIONS...] OUTPUT')
+if os.environ.get('MT7921_GAIN') and '--gain' not in extra:
+    extra.extend(['--gain', os.environ['MT7921_GAIN']])
+if os.environ.get('MT7921_RECOVER') == '1' and '--recover' not in extra:
+    extra.append('--recover')
 if not compact.is_file():
     sys.exit('build drive_compact with cargo build --manifest-path cv2x-rs/Cargo.toml --release --example drive_compact')
 
@@ -26,7 +54,7 @@ def stop(*_):
 
 signal.signal(signal.SIGINT, stop)
 signal.signal(signal.SIGTERM, stop)
-producer = subprocess.Popen([producer_bin, '--frequency', freq, '--rate', rate, '-'], stdout=subprocess.PIPE)
+producer = subprocess.Popen([producer_bin, '--frequency', freq, '--rate', rate, *extra, '-'], stdout=subprocess.PIPE)
 try:
     if stopping:
         stop()

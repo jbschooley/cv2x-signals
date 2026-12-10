@@ -7,7 +7,10 @@ from datetime import datetime, timezone
 from itertools import count
 from pathlib import Path
 
-recorder, run_dir, rate = sys.argv[1:]
+recorder, run_dir, rate, *extra = sys.argv[1:]
+env_gain = os.environ.get("MT7921_GAIN")
+if env_gain and "--gain" not in extra:
+    extra = [*extra, "--gain", env_gain]
 run = Path(run_dir)
 run.mkdir(exist_ok=True)
 child = None
@@ -30,9 +33,10 @@ for seq in count(1):
     stem = f"mt7921-{seq:03d}"
     output = run / f"{stem}.cs16"
     with (run / f"{stem}.log").open("x") as log:
-        log.write(f"start_utc={datetime.now(timezone.utc).isoformat()} sample_rate={rate} frequency=5915000000\n")
+        extra_str = (" extra=" + " ".join(extra)) if extra else ""
+        log.write(f"start_utc={datetime.now(timezone.utc).isoformat()} sample_rate={rate} frequency=5915000000{extra_str}\n")
         log.flush()
-        child = subprocess.Popen([recorder, "--frequency", "5915000000", "--rate", rate, str(output)],
+        child = subprocess.Popen([recorder, "--frequency", "5915000000", "--rate", rate, *extra, str(output)],
                                  stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
         if stopping:
             stop()
