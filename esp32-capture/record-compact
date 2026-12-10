@@ -1,0 +1,40 @@
+#!/usr/bin/env python3
+import os
+import signal
+import subprocess
+import sys
+from pathlib import Path
+
+compact = Path(__file__).resolve().parents[1] / 'cv2x-rs/target/release/examples/drive_compact'
+producer_bin = os.environ.get('BIRRIA_RX_PIPE', 'birria_rx_pipe')
+if len(sys.argv) != 6:
+    sys.exit('expected --frequency HZ --rate SPS OUTPUT')
+freq_flag, freq, rate_flag, rate, output = sys.argv[1:]
+if (freq_flag, rate_flag) != ('--frequency', '--rate'):
+    sys.exit('expected --frequency HZ --rate SPS OUTPUT')
+if not compact.is_file():
+    sys.exit('build drive_compact with cargo build --manifest-path cv2x-rs/Cargo.toml --release --example drive_compact')
+
+producer = None
+stopping = False
+
+def stop(*_):
+    global stopping
+    stopping = True
+    if producer is not None and producer.poll() is None:
+        producer.terminate()
+
+signal.signal(signal.SIGINT, stop)
+signal.signal(signal.SIGTERM, stop)
+producer = subprocess.Popen([producer_bin, '--frequency', freq, '--rate', rate, '-'], stdout=subprocess.PIPE)
+try:
+    if stopping:
+        stop()
+    with producer.stdout as samples:
+        consumer = subprocess.Popen([compact, 'archive', output, rate], stdin=samples)
+    consumer_status = consumer.wait()
+finally:
+    if producer.poll() is None:
+        producer.terminate()
+producer_status = producer.wait()
+sys.exit(consumer_status or producer_status)

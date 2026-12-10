@@ -1,0 +1,11 @@
+--- a/examples/birria_rx.c
++++ b/examples/birria_rx.c
+@@ -166,7 +166,7 @@
+             return 1;
+         }
+     }
+-    recorder.file = fopen(arguments.output, "wbx");
++    recorder.file = strcmp(arguments.output, "-") == 0 ? stdout : fopen(arguments.output, "wbx");
+     if (!recorder.file) {
+         perror("Output (must not already exist)");
+         birriasdr_close(dev);
