@@ -1,5 +1,226 @@
 # MT7921 / MT7961 SDR and firmware references
 
+## Manual LNA 5 gain sweep, 2026-12-09
+
+Five consecutive 10-second stick segments at 5915 MHz and 40 MS/s, paired with
+continuous C5 `V2XRX` capture in a fixed position (`1,006` C5 records). All
+five stick segments completed with `stream=success` and zero overruns (`8.00 GB`
+total). Clock fits aligned 20–35 anchors per segment (4.26–4.42 ppm, max residual
+1.0–13.1 µs).
+
+| Segment (setting) | Stick SPaT / MAP, raw scan | Aligned C5 SPaT / MAP | Matching SCI | Exact stick payloads (raw / replay) | Median pilot (stick / C5) | Clean-symbol SNR (stick / C5, dB) | Clean RMS / peak | `36x` jumps (/s) | Zero-blankings (/s) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `01-default` (`default`) | 72 / 0 | 42 / 0 | 39 | 9 / 12 | 0.669 / 0.940 | 6.8 / 15.3 | 200.5 / 8,188 | 2,705.2 | 1,942.7 |
+| `02-lna5-d0` (`5,8,0`) | 124 / 0 | 33 / 0 | 32 | 8 / 8 | 0.698 / 0.942 | 5.5 / 15.3 | 35.3 / 248 | 0.0 | 217.2 |
+| `03-lna5-d2` (`5,8,2`) | 139 / 0 | 41 / 1 | 42 | 19 / 22 | 0.766 / 0.951 | 7.7 / 16.1 | 45.8 / 332 | 0.0 | 52.9 |
+| `04-lna5-d12` (`5,8,12`) | 105 / 0 | 37 / 0 | 37 | 10 / 10 | 0.687 / 0.946 | 6.2 / 15.1 | 152.7 / 1,048 | 0.0 | 10,971.9 |
+| `05-default` (`default`) | 37 / 1 | 43 / 0 | 43 | 5 / 9 | 0.620 / 0.917 | 5.1 / 14.6 | 211.8 / 8,188 | 2,268.4 | 1,701.9 |
+
+Manual `5,8,2` (`LNA=5`, `LPF=8`, `digital=2`) outperformed both `default`
+controls and the other `LNA=5` codes:
+
+- **Default mode suffers hardware AGC false-triggers:** Even at a quiet desk
+  (`cold-5915.cs16`), `default` mode triggers `573/s` gain jumps (1,300–11,250/s
+  on air, `2,268–2,705/s` here) where sample steps jump 9× (`gcd` 4 → 36) and
+  RMS jumps ~5.5× (+15 dB) for 23.0, 81.0, or 153.0 µs before muting to 49
+  consecutive `(0,0)` samples (1.23 µs) with a DC recovery transient. That
+  transient corrupts 16-QAM equalization and inflates 4-bit window packing.
+- **High digital codes re-trigger 49-sample zero-blankings:** Manual `LNA=5`
+  eliminated all `36x` jumps (`0.0/s`), and in 1-second probes (`5,8,0..3` vs.
+  `5,8,4..12`, `5,6,8`, `5,4,8`) digital gain stepped at +1 dB/code with zero
+  sample railing, **but** codes with `digital >= 4` triggered 1,260–10,972/s
+  49-sample `(0,0)` blankings (`10,971.9/s` in `04-lna5-d12`), dragging `5,8,12`
+  down to `10/37` matched payloads.
+- **`5,8,2` is the current best gain setting:** It eliminated `36x` jumps (`0.0/s`),
+  kept zero-blankings low (`52.9/s`), and matched **22 of 27** aligned C5
+  payloads at 6436 (`81.5%`, pilot `0.827` vs. `0.794` / `0.713` in `default`)
+  plus the only raw-scan `6461` decode (`SPAT:6461`, `139` raw SPaT total vs.
+  `72` and `37` in `default`). A paired 6.9–14.9 dB SNR gap to the C5 remains
+  (with `+2.0 to +4.2 dB` clean-symbol SNR at `6461` vs. `14.6–17.8 dB` on C5),
+  pointing next to physical placement/USB-3 extension co-location off the laptop
+  chassis. [LNA 5 sweep comparison CSV](../esp32-capture/captures/paired-lna5-sweep-20261210T014923Z.jwztz1o4/lna5-sweep-comparison.csv)
+
+## Host queue overrun fix (`mt7921_rx`)
+
+All 22 USB overruns across the earlier 20/40 MS/s drives and confirmed
+orientation check exited with `firmware state=0; stage=7` (zero device-side
+`firmware state=9` SRAM overruns). BirriaSDR's `usb_stream.c` buffers `512 × 64 KiB`
+(`32 MiB`, only 200 ms at 160 MB/s), and `birria_rx` writes via synchronous
+buffered `fwrite()` inside the sample callback thread without `F_NOCACHE`, so
+any macOS APFS flush or pipe stall over 200 ms overflows the host USB queue.
+
+[mt7921_rx.c](../esp32-capture/mt7921_rx.c) decouples `birriasdr_read_async()`
+callbacks (`65,536` complex samples/callback) from disk/pipe writes using a
+pre-faulted ring buffer (default `256 MiB`, `1.6 s` at 160 MB/s) and a dedicated
+writer thread with `F_NOCACHE` on regular files, `SIGPIPE` ignored so
+`birriasdr_close()` always restores analog gain overrides before reset, plus
+`--gain default|LNA,LPF,DIG`, `--buffer-mb`, and `--recover`.
+[record-stick.py](../esp32-capture/record-stick.py) and
+[record-compact](../esp32-capture/record-compact) forward extra flags and
+`MT7921_GAIN` / `MT7921_RECOVER=1` to the recorder.
+
+```sh
+cc -O2 -Wall -Wextra -Werror -pthread \
+  -I"$birria_src/include" esp32-capture/mt7921_rx.c \
+  -L"$birria_src/build" -Wl,-rpath,"$birria_src/build" -lbirriasdr \
+  -o "$birria_src/build/mt7921_rx"
+```
+
+Verified at 5915 MHz, 40 MS/s, `--gain 5,8,2`:
+
+- **60 s raw capture (9.60 GB):** `2,400,000,000` complex samples, `stream=success`,
+  `firmware state=3`, `stage=8`, `reset=success`, `ring_peak_mb=21.0/256`, `ring_overrun=0`.
+- **20 s live compact pipe (`record-compact`):** `785,324,032` complex samples,
+  `stream=success`, `ring_peak_mb=0.8/256`, `ring_overrun=0`, `4,693` of
+  `39,264` windows retained (`1.20 GB`), replaying `587` SPaT rows including both
+  `6436` and `6461`.
+
+## Confirmed orientation repeat, 2026-12-09
+
+Jacob confirmed each position before recording. The stick used 5915 MHz,
+40 MS/s and default gain. The C5 stayed in place. The original final turned
+segment stopped at 2.50 seconds with a USB overrun. The full 15-second retry
+used the confirmed turned position and a fresh C5 session. Use the three
+full 15-second samples for the comparison.
+
+| Confirmed position | Stick SPaT / MAP at 6436 | Exact matches to C5 SPaT at 6436 | Median stick / C5 payload pilot score at 6436 |
+| --- | ---: | ---: | ---: |
+| Turned | 92 / 23 | 26 / 41 | 0.938 / 0.929 |
+| Unturned | 60 / 1 | 9 / 35 | 0.749 / 0.931 |
+| Turned again, retry | 90 / 11 | 9 / 14 | 0.913 / 0.924 |
+
+At 6436 the stick matched about 64% of aligned C5 payloads in each turned
+sample and 26% unturned. The C5 pilot score was similar across positions.
+The stick pilot score dropped unturned and returned near the C5 score
+after turning back. All stick SPaT and MAP came from 6436. At 6461 the
+stick matched SCI for 5 of 6, 5 of 17 and 15 of 18 aligned C5 transmissions
+in order, with zero exact payloads in each position. Turning the laptop
+improves reception from 6436 at this location. The experiment leaves
+antenna orientation, laptop shielding and local reflections as possible
+mechanisms. Use the turned position for reception from 6436 at this spot.
+[Initial comparison](../esp32-capture/captures/paired-confirmed-orientation-20261210T013323Z.ngamwdiw/orientation-comparison.csv)
+· [Full turned retry](../esp32-capture/captures/paired-confirmed-orientation-20261210T013323Z.ngamwdiw/returned-retry/orientation-comparison.csv)
+
+## Laptop orientation check, 2026-12-09
+
+Three 15-second stick samples at 5915 MHz, 40 MS/s and default gain.
+The logger recorded movement cues. Afterward Jacob recalled that the laptop
+was likely already turned during the first sample and unturned during both
+later samples. Use that recollection for the physical orientation and the
+segment timestamps for the capture order. The C5 listened continuously and
+exported 1,597 records. All three stick segments completed without overruns
+(7.20 GB total).
+
+| Segment and recalled orientation | Stick SPaT / MAP | C5 SPaT in window | Exact stick payloads among aligned C5 packets |
+| --- | ---: | ---: | ---: |
+| First, likely turned | 118 / 17 | 16 | 3 / 16 |
+| Second, likely unturned | 0 / 0 | 26 | Alignment unverified |
+| Third, likely unturned | 6 / 0 | 18 | 0 / 18 |
+
+All stick messages were from 6436. In the first segment, the stick matched
+SCI for six of eight C5 SPaT from 6461. It decoded no payloads from that site
+in any phase. The second segment had only one candidate clock anchor. A replay
+using the clock drift from the baseline recovered no payloads and produced
+no additional alignment anchors. Its C5 count in the table uses host
+timestamps. The strong first segment and weak later segments are consistent
+with an orientation effect at 6436. The test lacks a confirmed return to the
+first position.
+[Orientation capture and decoder outputs](../esp32-capture/captures/paired-orientation-20261210T011631Z.dbg1xyha/)
+
+### Confirmed orientation repeat
+
+1. Wait for Jacob's start signal. Use 5915 MHz, 40 MS/s and default gain on
+   the stick. Keep the C5 in one position with continuous `V2XRX` capture.
+2. Use the position from the strong first sample as `turned`. Confirm it
+   with Jacob before starting the first 15-second stick sample.
+3. Capture `unturned`, then `turned` again for 15 seconds each. Wait for
+   Jacob to confirm each move is complete before opening the next stick
+   segment. Record the confirmed position and the actual capture start time.
+   Keep the stick plugged in, and move the laptop between segments.
+4. Compare C5-aligned payload matches and pilot scores by site, along with the
+   raw scan SPaT and MAP counts. Look for the recovery at 6436 to repeat in
+   both turned samples. Check 6461 separately.
+
+## Live sample-rate comparison, 2026-12-09
+
+Alternated 20, 40, 20 and 40 MS/s in four 8-second raw captures at 5915 MHz
+and default gain. All stick segments completed without overruns (3.84 GB total).
+The C5 listened continuously and stopped with 529 records. Compare decoded
+physical transmissions after removing duplicate overlapping decoder windows.
+
+| Stick sample rate | Stick SPaT / MAP, raw scan | Aligned C5 SPaT / MAP | Matching SCI | Exact stick payloads after replay |
+| --- | ---: | ---: | ---: | ---: |
+| 20 MS/s, first | 7 / 0 | 20 / 0 | 16 | 0 |
+| 40 MS/s, first | 17 / 0 | 27 / 0 | 26 | 5 |
+| 20 MS/s, second | 2 / 0 | 30 / 0 | 23 | 0 |
+| 40 MS/s, second | 13 / 0 | 22 / 0 | 21 | 1 |
+
+At 20 MS/s the stick decoded nine SPaT in the raw scan and matched zero of
+50 aligned C5 payloads. At 40 MS/s it decoded 30 SPaT in the raw scan and
+matched six of 49 aligned C5 payloads after replay. All stick SPaT were from
+6436. At 6461, the stick matched SCI for 11 of 12 C5 SPaT at 20 MS/s and
+15 of 16 at 40 MS/s, with zero matched payloads at either rate. No MAP was
+observed in the compared windows. On the matched SCI bursts, median stick
+payload pilot agreement at 6436 rose from 0.581 to 0.714 at 40 MS/s. At
+6461 it rose from 0.391 to 0.462. The C5 scored higher on all 86 matched
+SCI bursts. Keep 40 MS/s at default gain for field captures. The two
+hardware rates use different receive filters, so this result does not
+isolate sampling rate from filter behavior.
+[Per-burst sample-rate comparison](../esp32-capture/captures/paired-rate-20261210T010844Z.rnfyn28f/rate-sweep-comparison.csv)
+
+## Fixed-position gain sweep, 2026-12-09
+
+Alternated default gain and the manual preset (LNA 4, LPF 8, digital 0) at
+5915 MHz and 40 MS/s. All four 12-second raw stick segments completed without
+overruns (7.68 GB total). The C5 recorded continuously and stopped with 786
+records. Independent clock fits for the stick segments used 48, 11, seven and
+seven anchors, with maximum residuals below 1.4 µs.
+
+| Segment | Stick SPaT / MAP, raw scan | Aligned C5 SPaT / MAP | Matching SCI | Exact stick payloads after replay | Median stick pilot score |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Default 1 | 97 / 0 | 54 / 2 | 51 | 22 | 0.772 |
+| LNA 4 1 | 0 / 0 | 41 / 0 | 33 | 0 | 0.462 |
+| Default 2 | 1 / 0 | 32 / 0 | 29 | 0 | 0.491 |
+| LNA 4 2 | 0 / 0 | 38 / 0 | 31 | 0 | 0.421 |
+
+Counts are physical transmissions with overlapping decoder windows deduplicated.
+The raw stick scan can hear packets absent from the C5 export. Matching SCI and
+exact payload counts use only the aligned C5 set. The C5 had the cleaner payload
+pilots on all 144 matched SCI bursts. Median pilot score on those bursts was
+0.936 for the C5 and 0.685 for the stick at default, and 0.935 and 0.441 with
+the stick at LNA 4. All 98 stick SPaT were from 6436. Neither stick setting
+decoded a MAP or any SPaT from 6461.
+
+The manual preset recovered zero of 79 aligned payloads. Default recovered
+22 of 88, all during the first segment. Median raw stick RMS across aligned
+subframes was 332 counts at default and 29 at LNA 4, with no output-rail samples
+in either mode. Default's second segment had higher RMS but worse pilot
+agreement than its first. Keep default gain for field recordings. The
+variation between the default runs leaves the size of the gain effect and the
+cause of the quality swing unmeasured. A stable bench source would let us test
+one gain code or input level at a time.
+[Gain sweep captures and per-burst CSV](../esp32-capture/captures/paired-gain-sweep-20261210T005738Z.ump2ai37/gain-sweep-comparison.csv)
+
+### Offline sample-rate and timing checks
+
+Upsampled the 167 aligned C5 recordings to 40 MS/s and sent them through the
+same floating-point decoder path used for stick I/Q. All 167 retained their
+exact payloads. On the stick's matching raw windows, FIR resampling to 30.72
+or 20 MS/s yielded 21 exact C5 payloads in each mode. Searching nearby FFT
+timings on the 40 MS/s input got back to 22, all already found in the prior
+gain-sweep replay. These controls point away from the nominal input rate,
+resampler and tested timing shifts as the primary causes of the gap.
+
+For the next live comparison, alternate actual 20 and 40 MS/s acquisitions
+at 5915 MHz and default gain while the C5 listens continuously. Keep the
+position and orientation fixed. Compare matched-packet pilot quality, SCI and
+exact payloads by intersection. BirriaSDR changes its analog and digital
+filter settings with sample rate, so this hardware comparison tests a
+different receive path than offline downsampling. Test stick placement or
+orientation separately, with the sample rate held fixed.
+[Replay CSVs](../esp32-capture/captures/paired-gain-sweep-20261210T005738Z.ump2ai37/channel-replay/)
+· [BirriaSDR filter profiles](https://github.com/luigifcruz/BirriaSDR/blob/3b227724d7a8ea9f447248b45ce8c586f818ed5f/docs/mt7921.md#filtering)
+
 ## Nearby reception check, 2026-12-09
 
 The 12-second raw stick sample ran at 5915 MHz, 40 MS/s and default gain. Counts
