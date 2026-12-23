@@ -32,6 +32,8 @@ final class Mt7921Native {
     static native int nativeStreamGated(long handle, long freqHz, int rate, int lna, int lpf, int dig,
                                         int gateMode, int threshQ4, int cpThreshQ8, Callback cb);
 
+    static native void nativeRequestUsbReset(long handle);
+
     static native void nativeCancel(long handle);
 
     static native String nativeClose(long handle);

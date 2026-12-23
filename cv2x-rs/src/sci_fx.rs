@@ -487,8 +487,7 @@ impl<'a> FxFront<'a> {
             return Vec::new();
         }
         inside.sort_by(|a, b| a.partial_cmp(b).unwrap_or(core::cmp::Ordering::Equal));
-        let m = inside.len();
-        let floor = if m % 2 == 1 { inside[m / 2] } else { (inside[m / 2 - 1] + inside[m / 2]) / 2.0 };
+        let floor = crate::phy::prb_noise_floor(&inside);
         let thr = floor * libm::pow(10.0, 0.6);
         (0..NRB).filter(|&p| e[p] > 0.0 && e[p] > thr).collect()
     }

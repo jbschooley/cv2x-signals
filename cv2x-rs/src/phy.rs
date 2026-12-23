@@ -419,11 +419,18 @@ impl Subframe {
             return Vec::new();
         }
         inside.sort_by(|a, b| a.partial_cmp(b).unwrap_or(core::cmp::Ordering::Equal));
-        let n = inside.len();
-        let floor = if n % 2 == 1 { inside[n / 2] } else { (inside[n / 2 - 1] + inside[n / 2]) / 2.0 };
+        let floor = prb_noise_floor(&inside);
         let thr = floor * libm::pow(10.0, 0.6) as F;
         (0..NRB).filter(|&p| e[p] > 0.0 && e[p] > thr).collect()
     }
+}
+
+/// Estimate the per-PRB thermal noise floor from sorted positive PRB energies.
+/// Wideband C-V2X grants (e.g. 50-70 PRB MAP frames or concurrent transmitters)
+/// lift the median into the signal; the 25th percentile stays in the noise floor
+/// while avoiding 20 MS/s band-edge filter tilt that can trigger false PRBs.
+pub(crate) fn prb_noise_floor<T: Copy>(sorted_inside: &[T]) -> T {
+    sorted_inside[sorted_inside.len() / 4]
 }
 
 /// (score, prb, ncs index, delta) by non-coherent DMRS correlation.
@@ -1013,4 +1020,38 @@ pub fn pssch_plan(r: &mut Sci, t: &mut Tables) -> Option<(Sched, [Vec<F>; 4], co
     let base = Sched { fs: sf.fs, foff_hz: sf.foff_hz, conj: sf.conj, nfft: sf.nfft, k: sf.k, cfo: sf.cfo, t0: r.t0, delta,
         kch0, msc, qm, a, nx, dmrs_nssf: best_nssf, dmrs_rel: best_rel, nssf: best_nssf, rv: rvs[0], alias: 0 };
     Some((base, dm, nssfs, rvs))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prb_noise_floor_handles_wideband_occupancy() {
+        // 50 noise PRBs (around 1.0, with slight band-edge rolloff down to 0.7)
+        // + 50 signal PRBs (+14 dB = 25.0). Median would be ~13.0, lifting +6 dB
+        // threshold to ~52.0 and hiding all 50 signal PRBs.
+        let mut inside = Vec::with_capacity(100);
+        for _ in 0..4 {
+            inside.push(0.7f32);
+        }
+        for _ in 0..46 {
+            inside.push(1.0f32);
+        }
+        for _ in 0..50 {
+            inside.push(25.0f32);
+        }
+        let floor = prb_noise_floor(&inside);
+        let thr = floor * libm::pow(10.0, 0.6) as f32;
+        assert!((floor - 1.0).abs() < 1e-6, "floor={floor}");
+        assert!(thr < 25.0 && thr > 1.0, "thr={thr}");
+
+        // Even at 70% PRB occupancy, the 25th percentile stays in noise.
+        let mut wide = vec![1.0f32; 30];
+        wide.extend(core::iter::repeat(25.0f32).take(70));
+        assert!((prb_noise_floor(&wide) - 1.0).abs() < 1e-6);
+
+        // Small slices never panic.
+        assert_eq!(prb_noise_floor(&[42.0f32]), 42.0);
+    }
 }

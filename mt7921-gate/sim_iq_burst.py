@@ -738,14 +738,14 @@ def main():
         assert np.array_equal(dec0, real_slice[:2048])
         print("PASS Test 1 (Mode 0 legacy continuous): 4 finite packets bit-exact, state=2")
 
-        # Test 2: Mode 1 Gated 40 MS/s on 1.35s real signal + quiet prefix
+        # Test 2: Mode 1 Gated 40 MS/s on 1.35s real signal + quiet prefix (firmware defaults: thresh_q4=20, post_chunks=22)
         sram1 = cs16_to_sram_words(combined_40, 40_000_000)
         sim1 = Mt7921Sim(elf_base, table, syms, sram1, dma_pkt_us=250.0)
         nonce1 = 0x13572468
         sim1.mbox_write(4, nonce1)
         sim1.mbox_write(112, 1)
-        sim1.mbox_write(116, 20)
-        sim1.mbox_write(120, 18)
+        sim1.mbox_write(116, 0)
+        sim1.mbox_write(120, 0)
         sim1.mbox_write(124, 30)
         sim1.mbox_write(132, 0)
         sim1.mbox_write(160, 1024)
@@ -764,6 +764,34 @@ def main():
               f"overruns={sim1.mbox_read(156)} SPAT:6436={spat1} "
               f"usb_rate={len(sim1.usb_frames)/1.35/1e6:.2f} MB/s")
 
+        # Test 2b: Mode 1 Gated 40 MS/s + Stage 2 CP (cp_thresh_q8=32) on real signal + 40M Wi-Fi rejection
+        sim1cp = Mt7921Sim(elf_base, table, syms, sram1, dma_pkt_us=250.0)
+        nonce1cp = 0x13579BDF
+        sim1cp.mbox_write(4, nonce1cp)
+        sim1cp.mbox_write(112, 1)
+        sim1cp.mbox_write(116, 20)
+        sim1cp.mbox_write(120, 0)
+        sim1cp.mbox_write(124, 30)
+        sim1cp.mbox_write(128, 0)
+        sim1cp.mbox_write(132, 0)
+        sim1cp.mbox_write(160, 1024)
+        sim1cp.mbox_write(164, 32)
+        sim1cp.run(stop_at_stream_end=True)
+        assert sim1cp.mbox_read(28) == 3, f"expected state=3 got {sim1cp.mbox_read(28)}"
+        assert sim1cp.mbox_read(40) == sim1cp.mbox_read(44)
+        b1cp, hb1cp, cp1cp, _ = parse_usb_frames(bytes(sim1cp.usb_frames), nonce1cp)
+        full_b1cp = [b for b in b1cp if (b["flags"] & 3) == 0 and b["packets"] == 30 and len(b["payloads"]) == 30]
+        assert len(hb1cp) >= 1 and len(cp1cp) == len(hb1cp)
+        assert len(full_b1cp) >= 2, f"expected >=2 Mode 1+CP bursts, got {len(full_b1cp)}"
+        assert all(b["cp_score_q8"] >= 32 for b in full_b1cp)
+        out1cp_csv, out1cp_log = run_drive_compact_replay(full_b1cp, t / "sim1cp.cs16", 40_000_000, 64_000, mode_packed_flags=False)
+        spat1cp = sum(1 for ln in out1cp_csv.splitlines() if "SPAT:6436" in ln)
+        assert spat1cp >= 1, f"expected decoded SPAT:6436 in Mode 1+CP:\n{out1cp_csv}\n{out1cp_log}"
+        print(f"PASS Test 2b (Mode 1 40 MS/s + CP=32): state=3 bursts={len(full_b1cp)} "
+              f"cp_rej={sim1cp.mbox_read(168)} last_cp_us={sim1cp.mbox_read(172)} max_cp_us={sim1cp.mbox_read(176)} "
+              f"scores={[b['cp_score_q8'] for b in full_b1cp[:5]]} SPAT:6436={spat1cp} "
+              f"usb_rate={len(sim1cp.usb_frames)/1.35/1e6:.2f} MB/s")
+
         # Test 3: Mode 2 Gated 20 MS/s Compacted (hardware-packed SRAM w/ zero words -> dense 8 KiB DMA)
         f_40 = combined_40.astype(np.float32)
         filt = 0.25 * f_40[:-2] + 0.5 * f_40[1:-1] + 0.25 * f_40[2:]
@@ -774,7 +802,7 @@ def main():
         sim2.mbox_write(4, nonce2)
         sim2.mbox_write(112, 2)
         sim2.mbox_write(116, 20)
-        sim2.mbox_write(120, 18)
+        sim2.mbox_write(120, 0)
         sim2.mbox_write(124, 30)
         sim2.mbox_write(128, 1)
         sim2.mbox_write(132, 0)
@@ -794,18 +822,18 @@ def main():
               f"overruns={sim2.mbox_read(156)} SPAT:6436={spat2} "
               f"usb_rate={len(sim2.usb_frames)/1.35/1e6:.2f} MB/s")
 
-        # Test 4: Mode 3 20 MS/s cs8 + Stage 2 CP (cp_thresh_q8=48) on real 03-lna5-d2.cs16
+        # Test 4: Mode 3 20 MS/s cs8 + Stage 2 CP (cp_thresh_q8=32) on real 03-lna5-d2.cs16
         sim4 = Mt7921Sim(elf_base, table, syms, sram2, dma_pkt_us=250.0)
         nonce4 = 0x369CF147
         sim4.mbox_write(4, nonce4)
         sim4.mbox_write(112, 3)
         sim4.mbox_write(116, 20)
-        sim4.mbox_write(120, 18)
+        sim4.mbox_write(120, 0)
         sim4.mbox_write(124, 28)
         sim4.mbox_write(128, 1)
         sim4.mbox_write(132, 0)
         sim4.mbox_write(160, 1024)
-        sim4.mbox_write(164, 48)
+        sim4.mbox_write(164, 32)
         sim4.run(stop_at_stream_end=True)
         assert sim4.mbox_read(28) == 3, f"expected state=3 got {sim4.mbox_read(28)}"
         assert sim4.mbox_read(40) == sim4.mbox_read(44)
@@ -813,19 +841,19 @@ def main():
         full_b4 = [b for b in b4 if (b["flags"] & 3) == 2 and b["packets"] == 7 and len(b["payloads"]) == 7]
         assert len(hb4) >= 1 and len(cp4) == len(hb4)
         assert len(full_b4) >= 2, f"expected >=2 Mode 3 bursts, got {len(full_b4)}"
-        assert all(b["cp_score_q8"] >= 48 and b["cs8_shift"] <= 6 for b in full_b4)
+        assert all(b["cp_score_q8"] >= 32 and b["cs8_shift"] <= 6 for b in full_b4)
         bytes_per_burst = 48 + full_b4[0]["packets"] * 8240
         assert bytes_per_burst <= 58 * 1024, f"Mode 3 burst too large: {bytes_per_burst}"
         out4_csv, out4_log = run_drive_compact_replay(full_b4, t / "sim4.cs16", 20_000_000, 32_000, mode_packed_flags=False)
         spat4 = sum(1 for ln in out4_csv.splitlines() if "SPAT:6436" in ln)
         assert spat4 >= 1, f"expected decoded SPAT:6436 in Mode 3:\n{out4_csv}\n{out4_log}"
-        print(f"PASS Test 4 (Mode 3 20 MS/s cs8 + CP=48): state=3 bursts={len(full_b4)} "
+        print(f"PASS Test 4 (Mode 3 20 MS/s cs8 + CP=32): state=3 bursts={len(full_b4)} "
               f"cp_rej={sim4.mbox_read(168)} last_cp_us={sim4.mbox_read(172)} max_cp_us={sim4.mbox_read(176)} "
               f"bytes/burst={bytes_per_burst} shifts={[b['cs8_shift'] for b in full_b4[:5]]} "
               f"scores={[b['cp_score_q8'] for b in full_b4[:5]]} SPAT:6436={spat4} "
               f"usb_rate={len(sim4.usb_frames)/1.35/1e6:.2f} MB/s")
 
-        # Test 5: Stage 2 CP rejection on synthetic 20 MHz 802.11a/n Wi-Fi OFDM bursts at 20 MS/s
+        # Test 5: Stage 2 CP rejection on synthetic 20 MHz 802.11a/n Wi-Fi OFDM bursts at 20 MS/s (CP=40)
         wifi_rng = np.random.default_rng(12345)
         n_wifi_total = 24_000_000  # 1.2s @ 20 MS/s
         wifi_iq = np.round(wifi_rng.normal(0.0, 22.0, size=(n_wifi_total, 2)))
@@ -852,12 +880,12 @@ def main():
         sim5.mbox_write(4, nonce5)
         sim5.mbox_write(112, 3)
         sim5.mbox_write(116, 20)
-        sim5.mbox_write(120, 18)
+        sim5.mbox_write(120, 0)
         sim5.mbox_write(124, 28)
         sim5.mbox_write(128, 1)
         sim5.mbox_write(132, 0)
         sim5.mbox_write(160, 1024)
-        sim5.mbox_write(164, 48)
+        sim5.mbox_write(164, 40)
         sim5.run(stop_at_stream_end=True)
         assert sim5.mbox_read(28) == 3, f"expected state=3 got {sim5.mbox_read(28)}"
         b5, hb5, cp5, seq5 = parse_usb_frames(bytes(sim5.usb_frames), nonce5)
@@ -868,8 +896,35 @@ def main():
         assert rej_ratio5 >= 0.90, f"expected >=90% rejection of Wi-Fi triggers, got {rej_ratio5:.2%}"
         assert len(hb5) >= 1 and len(cp5) == len(hb5)
         assert cp5[-1][0] == cp_rej5
-        print(f"PASS Test 5 (Wi-Fi 20MHz CP rejection): state=3 cp_rej={cp_rej5} bursts_sent={bsent5} "
+        print(f"PASS Test 5 (Wi-Fi 20MHz CP=40 rejection @ 20M): state=3 cp_rej={cp_rej5} bursts_sent={bsent5} "
               f"rej_rate={rej_ratio5:.1%} hb={len(hb5)} last_cp_us={sim5.mbox_read(172)} max_cp_us={sim5.mbox_read(176)}")
+
+        # Test 6: Stage 2 CP rejection on synthetic 20 MHz Wi-Fi OFDM bursts at 40 MS/s (Mode 1 + CP=40)
+        wifi40_i16 = np.repeat(wifi_i16, 2, axis=0)
+        sram6 = cs16_to_sram_words(wifi40_i16, 40_000_000)
+        sim6 = Mt7921Sim(elf_base, table, syms, sram6, dma_pkt_us=250.0)
+        nonce6 = 0x66BB44DD
+        sim6.mbox_write(4, nonce6)
+        sim6.mbox_write(112, 1)
+        sim6.mbox_write(116, 20)
+        sim6.mbox_write(120, 0)
+        sim6.mbox_write(124, 30)
+        sim6.mbox_write(128, 0)
+        sim6.mbox_write(132, 0)
+        sim6.mbox_write(160, 1024)
+        sim6.mbox_write(164, 40)
+        sim6.run(stop_at_stream_end=True)
+        assert sim6.mbox_read(28) == 3, f"expected state=3 got {sim6.mbox_read(28)}"
+        b6, hb6, cp6, _ = parse_usb_frames(bytes(sim6.usb_frames), nonce6)
+        cp_rej6 = sim6.mbox_read(168)
+        bsent6 = sim6.mbox_read(136)
+        assert cp_rej6 >= 3, f"expected >=3 40M Wi-Fi rejections, got cp_rej={cp_rej6}, bursts={bsent6}"
+        rej_ratio6 = cp_rej6 / (cp_rej6 + bsent6)
+        assert rej_ratio6 >= 0.90, f"expected >=90% rejection of 40M Wi-Fi triggers, got {rej_ratio6:.2%}"
+        assert len(hb6) >= 1 and len(cp6) == len(hb6)
+        assert cp6[-1][0] == cp_rej6
+        print(f"PASS Test 6 (Wi-Fi 20MHz CP=40 rejection @ 40M Mode 1): state=3 cp_rej={cp_rej6} bursts_sent={bsent6} "
+              f"rej_rate={rej_ratio6:.1%} hb={len(hb6)} last_cp_us={sim6.mbox_read(172)} max_cp_us={sim6.mbox_read(176)}")
 
 
 if __name__ == "__main__":

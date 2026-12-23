@@ -86,6 +86,9 @@ public class MainActivity extends Activity {
     private UsbManager usb;
     private ReceiverLink usbLink; // UI thread only
     private final Runnable usbRetry = this::connectUsb;
+    private volatile boolean mt7921ForceUsbReset;
+    private volatile int mt7921WatchdogResets;
+    private static final int MAX_WATCHDOG_RESETS = 5;
     private boolean ble; // BLE scanning this session (off when Bluetooth is off and USB is used)
 
     private BluetoothAdapter adapter;
@@ -108,6 +111,7 @@ public class MainActivity extends Activity {
         PrintWriter records, stats, mt7921WinCsv;
         volatile String state = "connecting";
         long count, gaps, lastSeq = -1, bytes, mt7921CursorSamples;
+        Mt7921Timeline mt7921Timeline = new Mt7921Timeline();
         byte[] zeroPad;
         String lastStats = "";
 
@@ -186,12 +190,14 @@ public class MainActivity extends Activity {
                 }
                 mt7921Cs16.flush();
                 double ratio = noiseFloor != 0 ? (double) winEnergy / (double) noiseFloor : 0.0;
-                mt7921WinCsv.printf(Locale.US, "%d,%.4f,%.4f%n", mt7921CursorSamples, ratio, ratio - 1.0);
+                long winSample = mt7921Timeline.nextSampleIndex(triggerUs, rate, System.nanoTime());
+                mt7921WinCsv.printf(Locale.US, "%d,%.4f,%.4f%n", winSample, ratio, ratio - 1.0);
                 mt7921WinCsv.flush();
             } catch (IOException e) {
                 state = "write failed: " + e.getMessage();
                 return;
             }
+            mt7921WatchdogResets = 0;
             bytes += keepBytes;
             long seq = Integer.toUnsignedLong(burstId);
             if (lastSeq >= 0 && seq != lastSeq + 1) gaps++;
@@ -226,11 +232,23 @@ public class MainActivity extends Activity {
         }
 
         @Override
+        public void onMt7921NeedsReset(boolean watchdog) {
+            mt7921ForceUsbReset = true;
+            if (watchdog) mt7921WatchdogResets++;
+        }
+
+        @Override
         public void onEnd() {
             close();
             ui.post(() -> {
                 if (usbLink == link) usbLink = null;
-                if (recording && useUsb.isChecked()) ui.postDelayed(usbRetry, 2000); // replugged / restart
+                if (recording && useUsb.isChecked()) {
+                    if (mt7921WatchdogResets >= MAX_WATCHDOG_RESETS) {
+                        state = "MT7921 deaf floor persisted after " + MAX_WATCHDOG_RESETS + " resets; replug stick";
+                    } else {
+                        ui.postDelayed(usbRetry, 2000); // replugged / restart
+                    }
+                }
                 render();
             });
         }
@@ -283,8 +301,8 @@ public class MainActivity extends Activity {
         rotateModes.setOnCheckedChangeListener((box, on) -> getPreferences(MODE_PRIVATE).edit().putBoolean("rotateModes2", on).apply());
         mt7921Preset = new Spinner(this);
         mt7921Preset.setAdapter(new ArrayAdapter<>(this, android.R.layout.simple_spinner_dropdown_item, Mt7921Link.Preset.values()));
-        String savedPreset = getPreferences(MODE_PRIVATE).getString("mt7921Preset", Mt7921Link.Preset.GATE2_CP48.name());
-        Mt7921Link.Preset initialPreset = Mt7921Link.Preset.GATE2_CP48;
+        String savedPreset = getPreferences(MODE_PRIVATE).getString("mt7921Preset", Mt7921Link.Preset.GATE1_40M.name());
+        Mt7921Link.Preset initialPreset = Mt7921Link.Preset.GATE1_40M;
         try { initialPreset = Mt7921Link.Preset.valueOf(savedPreset); } catch (IllegalArgumentException ignored) { }
         mt7921Preset.setSelection(initialPreset.ordinal());
         mt7921Preset.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
@@ -323,6 +341,9 @@ public class MainActivity extends Activity {
         if (!ble && !useUsb.isChecked()) { setNote("turn Bluetooth on first"); return; }
         String ts = new SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(new Date());
         sessionDir = new File(getExternalFilesDir(null), "captures/" + ts);
+        receivers.clear();
+        mt7921ForceUsbReset = false;
+        mt7921WatchdogResets = 0;
         recording = true;
         toggle.setText("Stop recording");
         try {
@@ -400,20 +421,24 @@ public class MainActivity extends Activity {
                 setNote("cannot open files for usb: " + e.getMessage());
                 return;
             }
-            if (old != null) {
+            if (old != null && old.dir.equals(r.dir)) {
                 r.count = old.count;
                 r.gaps = old.gaps;
                 r.lastSeq = old.lastSeq;
                 r.bytes = old.bytes;
                 r.mt7921CursorSamples = old.mt7921CursorSamples;
+                r.mt7921Timeline = old.mt7921Timeline;
+                r.mt7921Timeline.onReconnect();
             }
             receivers.put("usb", r);
         }
         ReceiverLink l;
         if (Mt7921Link.isReceiver(dev)) {
             Mt7921Link.Preset preset = (Mt7921Link.Preset) mt7921Preset.getSelectedItem();
-            r.state = "opening MT7921";
-            l = new Mt7921Link(usb, dev, r, preset);
+            boolean forceReset = mt7921ForceUsbReset;
+            mt7921ForceUsbReset = false;
+            r.state = forceReset ? "resetting MT7921 USB" : "opening MT7921";
+            l = new Mt7921Link(usb, dev, r, preset, forceReset);
         } else {
             r.state = "opening USB";
             l = new UsbLink(usb, dev, r, rotateModes.isChecked() ? UsbLink.TEST_MODES : new String[]{"V2XC"});

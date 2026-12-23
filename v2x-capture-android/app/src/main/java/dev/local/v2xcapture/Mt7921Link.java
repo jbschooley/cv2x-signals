@@ -21,10 +21,10 @@ final class Mt7921Link extends Thread implements ReceiverLink {
     private static final long FREQ_HZ = 5915_000_000L;
 
     enum Preset {
-        GATE2_CP48("MT7921: 20M Gate2 + CP48 (Recommended)", 20_000_000, 2, 21, 48),
-        GATE2_RAW("MT7921: 20M Gate2 (Energy only)", 20_000_000, 2, 21, 0),
-        GATE3_CP48("MT7921: 20M Gate3 cs8 + CP48 (Min BW)", 20_000_000, 3, 21, 48),
-        GATE1_40M("MT7921: 40M Gate1 (Max sensitivity)", 40_000_000, 1, 21, 0);
+        GATE1_40M("MT7921: 40M Gate1 (Recommended)", 40_000_000, 1, 20, 0),
+        GATE1_40M_CP32("MT7921: 40M Gate1 + CP32 (Wi-Fi reject)", 40_000_000, 1, 20, 32),
+        GATE2_CP36("MT7921: 20M Gate2 + CP36", 20_000_000, 2, 20, 36),
+        GATE3_CP36("MT7921: 20M Gate3 cs8 + CP36 (Min BW)", 20_000_000, 3, 20, 36);
 
         final String label;
         final int rate;
@@ -46,6 +46,28 @@ final class Mt7921Link extends Thread implements ReceiverLink {
         }
     }
 
+    /** Detects a wedged RF front-end (sustained deaf noise floor with zero bursts) and triggers a USB reset. */
+    static final class FloorWatchdog {
+        static final long ABNORMAL_FLOOR = 25_000L;
+        static final long MIN_CHUNKS_SCANNED = 20_000L;
+        static final int CONSECUTIVE_REQUIRED = 3;
+        private int badStreak;
+        private boolean tripped;
+
+        boolean observe(long burstsSent, long chunksScanned, long noiseFloor) {
+            if (tripped) return false;
+            if (burstsSent == 0 && chunksScanned >= MIN_CHUNKS_SCANNED && noiseFloor > ABNORMAL_FLOOR) {
+                if (++badStreak >= CONSECUTIVE_REQUIRED) {
+                    tripped = true;
+                    return true;
+                }
+            } else {
+                badStreak = 0;
+            }
+            return false;
+        }
+    }
+
     interface Sink {
         void onMt7921Burst(byte[] cs16, int samples, int rate, int burstId, long triggerUs,
                            long winEnergy, long noiseFloor, int flags, int cpScoreQ8, int cs8Shift);
@@ -54,6 +76,8 @@ final class Mt7921Link extends Thread implements ReceiverLink {
 
         void onState(String state);
 
+        default void onMt7921NeedsReset(boolean watchdog) {}
+
         void onEnd();
     }
 
@@ -61,16 +85,23 @@ final class Mt7921Link extends Thread implements ReceiverLink {
     private final UsbDevice device;
     private final Sink sink;
     private final Preset preset;
+    private final boolean forceUsbReset;
+    private final FloorWatchdog watchdog = new FloorWatchdog();
     private final Object handleLock = new Object();
     private long handle;
-    private volatile boolean stopRequested, detached;
+    private volatile boolean stopRequested, detached, watchdogTripped;
 
     Mt7921Link(UsbManager mgr, UsbDevice device, Sink sink, Preset preset) {
+        this(mgr, device, sink, preset, false);
+    }
+
+    Mt7921Link(UsbManager mgr, UsbDevice device, Sink sink, Preset preset, boolean forceUsbReset) {
         super("mt7921-receiver");
         this.mgr = mgr;
         this.device = device;
         this.sink = sink;
-        this.preset = preset == null ? Preset.GATE2_CP48 : preset;
+        this.preset = preset == null ? Preset.GATE1_40M : preset;
+        this.forceUsbReset = forceUsbReset;
     }
 
     static boolean isReceiver(UsbDevice d) {
@@ -174,6 +205,9 @@ final class Mt7921Link extends Thread implements ReceiverLink {
                 sink.onState(detached ? "detached" : "stopped");
                 return;
             }
+            if (forceUsbReset) {
+                Mt7921Native.nativeRequestUsbReset(h);
+            }
             sink.onState("MT7921 active (" + (highSpeedOnly ? "USB2" : "USB3") + ", " + preset.label + ")");
             Mt7921Native.Callback cb = new Mt7921Native.Callback() {
                 @Override
@@ -190,13 +224,26 @@ final class Mt7921Link extends Thread implements ReceiverLink {
                             "bursts=%d;cp_rej=%d;scanned=%d;floor=%d;scan_us=%d;cp_us=%d/%d;drain_us=%d;ovr=%d",
                             burstsSent, cpRejected, chunksScanned, noiseFloor, maxScanUs,
                             lastCpUs, maxCpUs, lastDrainUs, gateOverruns));
+                    if (!stopRequested && watchdog.observe(burstsSent, chunksScanned, noiseFloor)) {
+                        watchdogTripped = true;
+                        Log.w(TAG, String.format(Locale.US,
+                                "abnormal sustained noise floor=%d with bursts=0 (scanned=%d); resetting USB",
+                                noiseFloor, chunksScanned));
+                        sink.onState("MT7921 abnormal floor (" + noiseFloor + "), resetting USB");
+                        sink.onMt7921NeedsReset(true);
+                        cancelIfOpen();
+                    }
                 }
             };
             int rc = Mt7921Native.nativeStreamGated(
                     h, FREQ_HZ, preset.rate, 5, 8, 2,
                     preset.gateMode, preset.threshQ4, preset.cpThreshQ8, cb);
-            if (rc != 0 && !stopRequested && !detached) {
-                String err = Mt7921Native.nativeErrorString(rc);
+            if (watchdogTripped) {
+                // state and reset flag already reported above
+            } else if (rc != 0 && !stopRequested && !detached) {
+                sink.onMt7921NeedsReset(false);
+                String detail = Mt7921Native.nativeLastError();
+                String err = (detail != null && !detail.isEmpty()) ? detail : Mt7921Native.nativeErrorString(rc);
                 sink.onState(err != null && !err.isEmpty() ? err : "MT7921 error " + rc);
             } else {
                 sink.onState(detached ? "detached" : "stopped");
