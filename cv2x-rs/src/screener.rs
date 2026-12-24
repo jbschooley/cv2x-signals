@@ -17,6 +17,10 @@ pub const DEFAULT_PEAK_MIN: f32 = 0.17;
 pub const DEFAULT_CONTRAST_MIN: f32 = 0.10;
 pub const DEDUP_PEAK_MIN: f32 = 0.145;
 pub const DEDUP_CONTRAST_MIN: f32 = 0.10;
+/// Conservative fast pre-screen thresholds for live phone decoding so Wi-Fi/OOB triggers
+/// are rejected in <0.5 ms without dropping weak or edge-clipped C-V2X subframes.
+pub const LIVE_PRESCREEN_PEAK_MIN: f32 = 0.135;
+pub const LIVE_PRESCREEN_CONTRAST_MIN: f32 = 0.070;
 /// Suppress local peaks within `+/- 10` symbol blocks (`+/- 720 us`), keeping adjacent `1.000 ms` subframes.
 pub const DEFAULT_NMS_BLOCKS: usize = 10;
 
@@ -258,6 +262,16 @@ pub fn score_window_13sym(cs16: &[u8], sample_rate: u32) -> Option<WindowScore> 
         b0 += SYM_BINS as isize;
     }
     best
+}
+
+/// Fast `<0.5 ms` 13-symbol CP pre-screen for live CS16 decoding.
+/// Returns `true` when the window could contain a C-V2X subframe (or when the sample rate /
+/// window length is unsupported by the 13-symbol scorer), and `false` for pure noise / Wi-Fi.
+pub fn passes_live_cp_prescreen(cs16: &[u8], sample_rate: u32) -> bool {
+    match score_window_13sym(cs16, sample_rate) {
+        Some(sc) => sc.cp_peak >= LIVE_PRESCREEN_PEAK_MIN && sc.cp_contrast >= LIVE_PRESCREEN_CONTRAST_MIN,
+        None => true,
+    }
 }
 
 /// Streaming 13-symbol CP burst detector and non-maximum-suppression peak-picker.
@@ -746,5 +760,17 @@ mod tests {
         let s_full = score_window_13sym(unclipped, rate).expect("unclipped score");
         assert_eq!(s_full.symbols, 13, "s_full={s_full:?}");
         assert!(s_full.rank > s_clip.rank, "s_full={s_full:?} s_clip={s_clip:?}");
+    }
+
+    #[test]
+    fn live_cp_prescreen_rejects_noise_and_keeps_weak_burst() {
+        let rate = 40_000_000;
+        let factor = 2;
+        let mut win = make_noise_cs16(BASE_WINDOW * factor, 100.0, 211);
+        assert!(!passes_live_cp_prescreen(&win, rate));
+
+        // Weak burst (~-3 dB wideband) must still pass the conservative live pre-screen.
+        add_subframe_burst(&mut win, rate, PRE_US * 40, 120.0, 0.05, 222);
+        assert!(passes_live_cp_prescreen(&win, rate));
     }
 }

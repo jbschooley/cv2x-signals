@@ -41,6 +41,7 @@ import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.Spinner;
 import android.widget.TextView;
+import java.io.BufferedOutputStream;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
@@ -56,6 +57,9 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.TreeMap;
 import java.util.UUID;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 
 /**
  * Records raw C-V2X captures (ITSQ records) from one or more V2X2MAP ESP32-C5 receivers over BLE,
@@ -110,8 +114,10 @@ public class MainActivity extends Activity {
         OutputStream raw, mt7921Cs16;
         PrintWriter records, stats, mt7921WinCsv;
         volatile String state = "connecting";
-        long count, gaps, lastSeq = -1, bytes, mt7921CursorSamples;
+        long count, gaps, lastSeq = -1, bytes, mt7921CursorSamples, mt7921DiskDropped;
         Mt7921Timeline mt7921Timeline = new Mt7921Timeline();
+        ThreadPoolExecutor mt7921DiskIo;
+        long mt7921DiskWrites;
         byte[] zeroPad;
         String lastStats = "";
 
@@ -134,14 +140,18 @@ public class MainActivity extends Activity {
 
         ReceiverLink link; // set for the USB receiver while its link runs; the link closes us when done
 
-        private void writeRecordRow(long seq, double uptimeS, int mhz, long sampleRate, long samples, long rawOffset) {
-            Location fix = lastFix;
+        private void writeRecordRow(Instant now, Location fix, long seq, double uptimeS, int mhz,
+                                    long sampleRate, long samples, long rawOffset) {
             records.printf(Locale.US, "%s,%d,%.6f,%d,%d,%d,%d,%s,%s,%s,%s%n",
-                    Instant.now(), seq, uptimeS, mhz, sampleRate, samples, rawOffset,
+                    now, seq, uptimeS, mhz, sampleRate, samples, rawOffset,
                     fix == null ? "" : String.format(Locale.US, "%.6f", fix.getLatitude()),
                     fix == null ? "" : String.format(Locale.US, "%.6f", fix.getLongitude()),
                     fix == null ? "" : String.format(Locale.US, "%.0f", fix.getAccuracy()),
                     fix == null ? "" : String.format(Locale.US, "%.1f", fix.getSpeed()));
+        }
+
+        private void writeRecordRow(long seq, double uptimeS, int mhz, long sampleRate, long samples, long rawOffset) {
+            writeRecordRow(Instant.now(), lastFix, seq, uptimeS, mhz, sampleRate, samples, rawOffset);
         }
 
         @Override
@@ -172,14 +182,43 @@ public class MainActivity extends Activity {
                                                long winEnergy, long noiseFloor, int flags, int cpScoreQ8, int cs8Shift) {
             if (records == null) return;
             LiveDecoder.offerCs16(cs16, rate, triggerUs);
+            mt7921WatchdogResets = 0;
             int padSamples = (rate / 1000) * 8 / 5;
             int padBytes = padSamples * 4;
             int keepBytes = Math.max(0, Math.min(cs16.length, Math.min(samples * 4, padBytes)));
+            long seq = Integer.toUnsignedLong(burstId);
+            if (lastSeq >= 0 && seq != lastSeq + 1) gaps++;
+            lastSeq = seq;
+            count++;
+            bytes += keepBytes;
+            if (mt7921DiskIo == null) {
+                mt7921DiskIo = new ThreadPoolExecutor(
+                        1, 1, 0L, TimeUnit.MILLISECONDS,
+                        new ArrayBlockingQueue<>(64),
+                        r -> { Thread t = new Thread(r, "mt7921-disk"); t.setDaemon(true); return t; });
+            }
+            Instant now = Instant.now();
+            Location fix = lastFix;
+            double ratio = noiseFloor != 0 ? (double) winEnergy / (double) noiseFloor : 0.0;
+            long monoNs = System.nanoTime();
+            try {
+                // Non-blocking enqueue so flash stalls never back-pressure the USB callback thread.
+                mt7921DiskIo.execute(() -> writeMt7921BurstOnDisk(
+                        cs16, keepBytes, padSamples, padBytes, rate, samples, seq, triggerUs, ratio, monoNs, now, fix));
+            } catch (java.util.concurrent.RejectedExecutionException full) {
+                mt7921DiskDropped++;
+                gaps++;
+            }
+        }
+
+        private void writeMt7921BurstOnDisk(byte[] cs16, int keepBytes, int padSamples, int padBytes,
+                                            int rate, int samples, long seq, long triggerUs,
+                                            double ratio, long monoNs, Instant now, Location fix) {
             try {
                 if (mt7921Cs16 == null) {
                     File f = new File(dir, "mt7921.cs16");
                     if (mt7921CursorSamples == 0 && f.exists()) mt7921CursorSamples = f.length() / 4L;
-                    mt7921Cs16 = new FileOutputStream(f, true);
+                    mt7921Cs16 = new BufferedOutputStream(new FileOutputStream(f, true), 256 * 1024);
                     mt7921WinCsv = writer("mt7921.cs16.windows.csv", "sample,cp_peak,cp_contrast");
                 }
                 mt7921Cs16.write(cs16, 0, keepBytes);
@@ -188,24 +227,18 @@ public class MainActivity extends Activity {
                     if (zeroPad == null || zeroPad.length < rem) zeroPad = new byte[rem];
                     mt7921Cs16.write(zeroPad, 0, rem);
                 }
-                mt7921Cs16.flush();
-                double ratio = noiseFloor != 0 ? (double) winEnergy / (double) noiseFloor : 0.0;
-                long winSample = mt7921Timeline.nextSampleIndex(triggerUs, rate, System.nanoTime());
+                long winSample = mt7921Timeline.nextSampleIndex(triggerUs, rate, monoNs);
                 mt7921WinCsv.printf(Locale.US, "%d,%.4f,%.4f%n", winSample, ratio, ratio - 1.0);
-                mt7921WinCsv.flush();
+                writeRecordRow(now, fix, seq, triggerUs / 1e6, 5915, rate, samples, mt7921CursorSamples * 4L);
+                mt7921CursorSamples += padSamples;
+                if ((++mt7921DiskWrites & 7L) == 0L) {
+                    mt7921Cs16.flush();
+                    mt7921WinCsv.flush();
+                    records.flush();
+                }
             } catch (IOException e) {
                 state = "write failed: " + e.getMessage();
-                return;
             }
-            mt7921WatchdogResets = 0;
-            bytes += keepBytes;
-            long seq = Integer.toUnsignedLong(burstId);
-            if (lastSeq >= 0 && seq != lastSeq + 1) gaps++;
-            lastSeq = seq;
-            count++;
-            writeRecordRow(seq, triggerUs / 1e6, 5915, rate, samples, mt7921CursorSamples * 4L);
-            records.flush();
-            mt7921CursorSamples += padSamples;
         }
 
         @Override
@@ -254,13 +287,18 @@ public class MainActivity extends Activity {
         }
 
         synchronized void close() {
+            if (mt7921DiskIo != null) {
+                mt7921DiskIo.shutdown();
+                try { mt7921DiskIo.awaitTermination(5, TimeUnit.SECONDS); } catch (InterruptedException ignored) { Thread.currentThread().interrupt(); }
+                mt7921DiskIo = null;
+            }
             if (gatt != null) try { gatt.close(); } catch (SecurityException ignored) { }
             gatt = null;
             try { if (raw != null) raw.close(); } catch (IOException ignored) { }
-            try { if (mt7921Cs16 != null) mt7921Cs16.close(); } catch (IOException ignored) { }
-            if (records != null) records.close();
+            try { if (mt7921Cs16 != null) { mt7921Cs16.flush(); mt7921Cs16.close(); } } catch (IOException ignored) { }
+            if (records != null) { records.flush(); records.close(); }
             if (stats != null) stats.close();
-            if (mt7921WinCsv != null) mt7921WinCsv.close();
+            if (mt7921WinCsv != null) { mt7921WinCsv.flush(); mt7921WinCsv.close(); }
             raw = mt7921Cs16 = null;
             records = stats = mt7921WinCsv = null;
         }
@@ -301,15 +339,15 @@ public class MainActivity extends Activity {
         rotateModes.setOnCheckedChangeListener((box, on) -> getPreferences(MODE_PRIVATE).edit().putBoolean("rotateModes2", on).apply());
         mt7921Preset = new Spinner(this);
         mt7921Preset.setAdapter(new ArrayAdapter<>(this, android.R.layout.simple_spinner_dropdown_item, Mt7921Link.Preset.values()));
-        String savedPreset = getPreferences(MODE_PRIVATE).getString("mt7921Preset", Mt7921Link.Preset.GATE1_40M.name());
-        Mt7921Link.Preset initialPreset = Mt7921Link.Preset.GATE1_40M;
+        String savedPreset = getPreferences(MODE_PRIVATE).getString("mt7921Preset2", Mt7921Link.Preset.GATE1_40M_CP32.name());
+        Mt7921Link.Preset initialPreset = Mt7921Link.Preset.GATE1_40M_CP32;
         try { initialPreset = Mt7921Link.Preset.valueOf(savedPreset); } catch (IllegalArgumentException ignored) { }
         mt7921Preset.setSelection(initialPreset.ordinal());
         mt7921Preset.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
             @Override
             public void onItemSelected(AdapterView<?> parent, View view, int pos, long id) {
                 Mt7921Link.Preset p = (Mt7921Link.Preset) parent.getItemAtPosition(pos);
-                getPreferences(MODE_PRIVATE).edit().putString("mt7921Preset", p.name()).apply();
+                getPreferences(MODE_PRIVATE).edit().putString("mt7921Preset2", p.name()).apply();
             }
 
             @Override

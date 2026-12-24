@@ -57,12 +57,12 @@ public class Mt7921Test {
     }
 
     @Test
-    public void defaultPresetIs40mGate1() {
-        assertEquals(Mt7921Link.Preset.GATE1_40M, Mt7921Link.Preset.values()[0]);
-        assertEquals(40_000_000, Mt7921Link.Preset.GATE1_40M.rate);
-        assertEquals(1, Mt7921Link.Preset.GATE1_40M.gateMode);
-        assertEquals(20, Mt7921Link.Preset.GATE1_40M.threshQ4);
-        assertEquals(0, Mt7921Link.Preset.GATE1_40M.cpThreshQ8);
+    public void defaultPresetIs40mGate1Cp32() {
+        assertEquals(Mt7921Link.Preset.GATE1_40M_CP32, Mt7921Link.Preset.values()[0]);
+        assertEquals(40_000_000, Mt7921Link.Preset.GATE1_40M_CP32.rate);
+        assertEquals(1, Mt7921Link.Preset.GATE1_40M_CP32.gateMode);
+        assertEquals(20, Mt7921Link.Preset.GATE1_40M_CP32.threshQ4);
         assertEquals(32, Mt7921Link.Preset.GATE1_40M_CP32.cpThreshQ8);
+        assertEquals(0, Mt7921Link.Preset.GATE1_40M.cpThreshQ8);
     }
 }

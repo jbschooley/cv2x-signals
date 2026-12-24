@@ -72,6 +72,9 @@ pub extern "system" fn Java_dev_local_v2xcapture_RustDecoder_decodeCs16(
 ) -> jstring {
     let Ok(bytes) = env.convert_byte_array(&cs16) else { return std::ptr::null_mut() };
     let msgs = catch_unwind(AssertUnwindSafe(|| {
+        if !cv2x::screener::passes_live_cp_prescreen(&bytes, sample_rate as u32) {
+            return None;
+        }
         let attempts = DECODER.with(|d| d.borrow_mut().decode_all_cs16_attempts(&bytes, sample_rate as u32, uptime_us));
         let mut decoded_any = false;
         let mut out = Vec::new();

@@ -21,8 +21,8 @@ final class Mt7921Link extends Thread implements ReceiverLink {
     private static final long FREQ_HZ = 5915_000_000L;
 
     enum Preset {
-        GATE1_40M("MT7921: 40M Gate1 (Recommended)", 40_000_000, 1, 20, 0),
-        GATE1_40M_CP32("MT7921: 40M Gate1 + CP32 (Wi-Fi reject)", 40_000_000, 1, 20, 32),
+        GATE1_40M_CP32("MT7921: 40M Gate1 + CP32 (Recommended)", 40_000_000, 1, 20, 32),
+        GATE1_40M("MT7921: 40M Gate1 (Energy only)", 40_000_000, 1, 20, 0),
         GATE2_CP36("MT7921: 20M Gate2 + CP36", 20_000_000, 2, 20, 36),
         GATE3_CP36("MT7921: 20M Gate3 cs8 + CP36 (Min BW)", 20_000_000, 3, 20, 36);
 
@@ -100,7 +100,7 @@ final class Mt7921Link extends Thread implements ReceiverLink {
         this.mgr = mgr;
         this.device = device;
         this.sink = sink;
-        this.preset = preset == null ? Preset.GATE1_40M : preset;
+        this.preset = preset == null ? Preset.GATE1_40M_CP32 : preset;
         this.forceUsbReset = forceUsbReset;
     }
 
