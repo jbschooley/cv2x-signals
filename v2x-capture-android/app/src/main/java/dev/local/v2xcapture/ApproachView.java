@@ -34,6 +34,8 @@ final class ApproachView extends View {
     private double posLat = Double.NaN, posLon;
     private String message = "";
     private StateLookup states = g -> 'U';
+    private float stableDensity = 2.0f;
+    private float uiScale = 1.0f;
 
     private final Paint lanePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint outline = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -44,20 +46,30 @@ final class ApproachView extends View {
 
     ApproachView(Context c) {
         super(c);
+        stableDensity = UiScale.stableDensity(c);
         lanePaint.setStyle(Paint.Style.STROKE);
         lanePaint.setStrokeCap(Paint.Cap.BUTT);
         outline.setStyle(Paint.Style.STROKE);
         outline.setColor(Color.WHITE);
         stopBar.setColor(Color.WHITE);
-        stopBar.setStrokeWidth(5f);
+        stopBar.setStrokeWidth(Math.max(2f, 1.8f * stableDensity));
         glyph.setColor(Color.WHITE);
         glyph.setTextAlign(Paint.Align.CENTER);
         glyph.setFakeBoldText(true);
         text.setColor(Color.LTGRAY);
         text.setTextAlign(Paint.Align.CENTER);
-        text.setTextSize(48f);
+        text.setTextSize(18f * stableDensity);
         me.setColor(Color.rgb(30, 110, 255));
         setBackgroundColor(Color.rgb(25, 25, 28));
+    }
+
+    /** Scale diagram zoom, strokes, labels, and ego marker independently of system display settings. */
+    void setUiScale(float density, float diagramScale) {
+        this.stableDensity = density > 0 ? density : 1.0f;
+        this.uiScale = UiScale.clampEffective(diagramScale);
+        stopBar.setStrokeWidth(Math.max(2f, 1.8f * this.stableDensity * this.uiScale));
+        text.setTextSize(18f * this.stableDensity * this.uiScale);
+        invalidate();
     }
 
     /** Show an intersection; upBearing = the driver's travel direction (compass degrees). */
@@ -100,8 +112,10 @@ final class ApproachView extends View {
             r = Math.max(r, Math.hypot(en[0], en[1]) + STOP_BAR_MARGIN_M);
         }
         r = Math.min(r, MAX_RADIUS_M);
-        float scale = (float) (Math.min(getWidth() / 2.0, getHeight() * CENTER_Y) / r);
+        float fitScale = (float) (Math.min(getWidth() / 2.0, getHeight() * CENTER_Y) / r);
+        float scale = fitScale * uiScale;
         float laneW = (float) (laneWidthM * scale * 0.9);
+        float outlineExtra = Math.max(2f, 2.5f * stableDensity * uiScale);
         // egress first, then other ingress, then the driver's lanes on top
         for (int pass = 0; pass < 3; pass++) {
             for (DrawLane l : lanes) {
@@ -115,7 +129,7 @@ final class ApproachView extends View {
                 lanePaint.setStrokeWidth(laneW);
                 lanePaint.setColor(l.ingress ? IntersectionsActivity.color(states.state(l.group)) : Color.rgb(70, 70, 75));
                 if (l.mine) {
-                    outline.setStrokeWidth(laneW + 8);
+                    outline.setStrokeWidth(laneW + outlineExtra);
                     c.drawPath(path, outline);
                 }
                 c.drawPath(path, lanePaint);
@@ -124,11 +138,18 @@ final class ApproachView extends View {
         }
         if (!Double.isNaN(posLat)) {
             float[] s = project(posLat, posLon, scale);
+            float markerUnit = Math.max(0.45f, stableDensity * uiScale * 0.45f);
+            float padX = 26f * markerUnit;
+            float padTop = 36f * markerUnit;
+            float padBot = 28f * markerUnit;
             // further out than the diagram shows: pin the arrow to the bottom edge
-            s[0] = Math.max(30, Math.min(getWidth() - 30, s[0]));
-            s[1] = Math.max(40, Math.min(getHeight() - 30, s[1]));
+            s[0] = Math.max(padX, Math.min(getWidth() - padX, s[0]));
+            s[1] = Math.max(padTop, Math.min(getHeight() - padBot, s[1]));
             Path a = new Path();
-            a.moveTo(s[0], s[1] - 34); a.lineTo(s[0] + 24, s[1] + 26); a.lineTo(s[0], s[1] + 14); a.lineTo(s[0] - 24, s[1] + 26);
+            a.moveTo(s[0], s[1] - 32f * markerUnit);
+            a.lineTo(s[0] + 22f * markerUnit, s[1] + 24f * markerUnit);
+            a.lineTo(s[0], s[1] + 13f * markerUnit);
+            a.lineTo(s[0] - 22f * markerUnit, s[1] + 24f * markerUnit);
             a.close();
             c.drawPath(a, me);
         }
@@ -145,7 +166,8 @@ final class ApproachView extends View {
         c.drawLine(-laneW / 2, 0, laneW / 2, 0, stopBar);
         if (!l.movements.isEmpty()) { // icons just upstream of the stop bar, pointing along the lane
             long n = l.movements.chars().distinct().count(); // icons side by side in one lane width
-            int size = Math.max(12, Math.round(laneW * 0.85f / Math.max(1f, n * 0.6f)));
+            int minArrow = Math.max(8, Math.round(6f * stableDensity * uiScale));
+            int size = Math.max(minArrow, Math.round(laneW * 0.85f / Math.max(1f, n * 0.6f)));
             MovementIcon icon = new MovementIcon(l.movements, size, Color.WHITE);
             icon.setBounds(-icon.getIntrinsicWidth() / 2, Math.round(laneW * 0.4f),
                     icon.getIntrinsicWidth() / 2, Math.round(laneW * 0.4f) + size);

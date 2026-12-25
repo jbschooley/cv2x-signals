@@ -3,6 +3,7 @@ package dev.local.v2xcapture;
 import android.Manifest;
 import android.app.Activity;
 import android.content.pm.PackageManager;
+import android.content.res.Configuration;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.location.LocationListener;
@@ -15,8 +16,10 @@ import android.text.SpannableStringBuilder;
 import android.text.Spanned;
 import android.text.style.ForegroundColorSpan;
 import android.text.style.StyleSpan;
+import android.view.ViewGroup;
 import android.view.WindowManager;
 import android.widget.Button;
+import android.widget.HorizontalScrollView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
@@ -61,13 +64,18 @@ public class IntersectionsActivity extends Activity {
     }
 
     private final Handler ui = new Handler(Looper.getMainLooper());
+    private final UiScale uiScale = new UiScale();
     private final Map<Integer, Ix> intersections = new LinkedHashMap<>();
     private final List<DriveLogic.Lane> ingressLanes = new ArrayList<>();
+    private LinearLayout rootCol, contentArea, rightPane, titleRow;
+    private HorizontalScrollView barScroll;
+    private ScrollView listScroll;
     private ApproachView view;
     private TextView title, list;
     private LinearLayout movementBar;
     private String barKey = "";
-    private Button playButton, speedButton, simButton, dataButton, nearbyButton;
+    private Button playButton, speedButton, simButton, dataButton, nearbyButton, sizeButton, hideBarButton, barToggleButton;
+    private boolean wideLayout, barHidden;
     private boolean nearby; // testing: also show live phases when not on an approach (parked, off its lanes)
     // "phone" = decoded on this phone as we drive, "drive_" = our earlier drive, "" = UDOT sample
     private String dataPrefix = "phone";
@@ -99,11 +107,18 @@ public class IntersectionsActivity extends Activity {
         super.onCreate(b);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         locations = getSystemService(LocationManager.class);
+        uiScale.load(this);
 
-        LinearLayout col = new LinearLayout(this);
-        col.setOrientation(LinearLayout.VERTICAL);
-        col.setBackgroundColor(Color.rgb(25, 25, 28));
+        rootCol = new LinearLayout(this);
+        rootCol.setOrientation(LinearLayout.VERTICAL);
+        rootCol.setBackgroundColor(Color.rgb(25, 25, 28));
+        barScroll = new HorizontalScrollView(this);
+        barScroll.setHorizontalScrollBarEnabled(false);
+        barScroll.setFillViewport(true);
         LinearLayout bar = new LinearLayout(this);
+        bar.setOrientation(LinearLayout.HORIZONTAL);
+        barScroll.addView(bar, new ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         playButton = button(bar, v -> { playing = !playing; updateButtons(); });
         speedButton = button(bar, v -> { speed = speed == 1 ? 4 : speed == 4 ? 16 : 1; updateButtons(); });
         simButton = button(bar, v -> setSim(!sim));
@@ -118,33 +133,171 @@ public class IntersectionsActivity extends Activity {
             loadDataset();
             updateButtons();
         });
+        sizeButton = button(bar, v -> uiScale.showDialog(this, this::applyUiScale));
+        hideBarButton = button(bar, v -> setBarHidden(true));
+        barHidden = getPreferences(MODE_PRIVATE).getBoolean("hideTopBar", false);
+
+        titleRow = new LinearLayout(this);
+        titleRow.setOrientation(LinearLayout.HORIZONTAL);
+        titleRow.setGravity(android.view.Gravity.CENTER_VERTICAL);
         title = new TextView(this);
-        title.setTextSize(15);
         title.setTextColor(Color.LTGRAY);
-        title.setPadding(24, 8, 24, 8);
         title.setSingleLine(true); // fixed height: long names get "…" instead of pushing the layout down
         title.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        title.setOnClickListener(v -> setBarHidden(!barHidden));
+        barToggleButton = new Button(this);
+        barToggleButton.setAllCaps(false);
+        barToggleButton.setBackgroundColor(Color.rgb(45, 45, 52));
+        barToggleButton.setTextColor(Color.LTGRAY);
+        barToggleButton.setOnClickListener(v -> setBarHidden(!barHidden));
+        titleRow.addView(title, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1));
+        titleRow.addView(barToggleButton, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+
         movementBar = new LinearLayout(this);
         view = new ApproachView(this);
         list = new TextView(this);
         list.setTypeface(Typeface.MONOSPACE);
-        list.setTextSize(15);
         list.setTextColor(Color.LTGRAY);
-        list.setPadding(24, 12, 24, 12);
-        ScrollView scroll = new ScrollView(this);
-        scroll.addView(list);
-        col.addView(bar);
-        col.addView(title);
-        col.addView(movementBar, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT));
-        col.addView(view, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 5));
-        col.addView(scroll, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 4));
-        setContentView(col);
+        listScroll = new ScrollView(this);
+        listScroll.addView(list);
+
+        contentArea = new LinearLayout(this);
+        rightPane = new LinearLayout(this);
+        rightPane.setOrientation(LinearLayout.VERTICAL);
+
+        rootCol.addView(barScroll, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+        rootCol.addView(contentArea, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1));
+        arrangeContent(false);
+        rootCol.addOnLayoutChangeListener((v, l, t, r, bot, ol, ot, or, ob) -> updateLayoutForSize(r - l, bot - t));
+        setContentView(rootCol);
+        applyBarVisibility();
+        applyUiScale();
         updateButtons();
 
         if (!loadDataset()) return;
         startGps();
         ui.post(tick);
+    }
+
+    private void setBarHidden(boolean hidden) {
+        barHidden = hidden;
+        getPreferences(MODE_PRIVATE).edit().putBoolean("hideTopBar", hidden).apply();
+        applyBarVisibility();
+        updateButtons();
+    }
+
+    private void applyBarVisibility() {
+        if (barScroll != null) {
+            barScroll.setVisibility(barHidden ? android.view.View.GONE : android.view.View.VISIBLE);
+        }
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        uiScale.load(this);
+        applyUiScale();
+    }
+
+    @Override
+    public void onConfigurationChanged(Configuration newConfig) {
+        super.onConfigurationChanged(newConfig);
+        applyUiScale();
+    }
+
+    private void updateLayoutForSize(int widthPx, int heightPx) {
+        if (widthPx <= 0 || heightPx <= 0) return;
+        float density = UiScale.stableDensity(this);
+        boolean wantWide = widthPx > heightPx * 1.15f && widthPx >= Math.round(460f * density);
+        if (wantWide != wideLayout) {
+            wideLayout = wantWide;
+            arrangeContent(wantWide);
+        }
+    }
+
+    private void arrangeContent(boolean wide) {
+        detachFromParent(titleRow);
+        detachFromParent(movementBar);
+        detachFromParent(view);
+        detachFromParent(listScroll);
+        detachFromParent(rightPane);
+        contentArea.removeAllViews();
+        rightPane.removeAllViews();
+        if (wide) {
+            if (getActionBar() != null) getActionBar().hide();
+            contentArea.setOrientation(LinearLayout.HORIZONTAL);
+            contentArea.addView(view, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 5));
+            rightPane.addView(titleRow, new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+            rightPane.addView(movementBar, new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+            rightPane.addView(listScroll, new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT, 0, 1));
+            contentArea.addView(rightPane, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 4));
+        } else {
+            if (getActionBar() != null) getActionBar().show();
+            contentArea.setOrientation(LinearLayout.VERTICAL);
+            contentArea.addView(titleRow, new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+            contentArea.addView(movementBar, new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+            contentArea.addView(view, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 5));
+            contentArea.addView(listScroll, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 4));
+        }
+    }
+
+    private static void detachFromParent(android.view.View child) {
+        if (child.getParent() instanceof ViewGroup) ((ViewGroup) child.getParent()).removeView(child);
+    }
+
+    private void applyUiScale() {
+        float density = UiScale.stableDensity(this);
+        float cScale = uiScale.controlsScale();
+        float pScale = uiScale.phasesScale();
+        int btnPadH = UiScale.ipx(8, density, cScale);
+        int btnPadV = UiScale.ipx(6, density, cScale);
+        int btnMinH = UiScale.ipx(36, density, cScale);
+        for (Button btn : new Button[]{playButton, speedButton, simButton, nearbyButton, dataButton, sizeButton, hideBarButton}) {
+            if (btn == null) continue;
+            UiScale.applyTextPx(btn, 13, density, cScale);
+            btn.setPadding(btnPadH, btnPadV, btnPadH, btnPadV);
+            btn.setMinWidth(0);
+            btn.setMinimumWidth(0);
+            btn.setMinHeight(btnMinH);
+            btn.setMinimumHeight(btnMinH);
+            btn.setSingleLine(true);
+        }
+        if (barToggleButton != null) {
+            UiScale.applyTextPx(barToggleButton, 12, density, cScale);
+            int tPadH = UiScale.ipx(8, density, cScale);
+            int tPadV = UiScale.ipx(3, density, cScale);
+            int tMinH = UiScale.ipx(26, density, cScale);
+            barToggleButton.setPadding(tPadH, tPadV, tPadH, tPadV);
+            barToggleButton.setMinWidth(0);
+            barToggleButton.setMinimumWidth(0);
+            barToggleButton.setMinHeight(tMinH);
+            barToggleButton.setMinimumHeight(tMinH);
+            barToggleButton.setSingleLine(true);
+            LinearLayout.LayoutParams lp = (LinearLayout.LayoutParams) barToggleButton.getLayoutParams();
+            if (lp != null) {
+                int mar = UiScale.ipx(4, density, cScale);
+                lp.setMargins(mar, mar, mar, mar);
+                barToggleButton.setLayoutParams(lp);
+            }
+        }
+        UiScale.applyTextPx(title, 14, density, cScale);
+        title.setPadding(UiScale.ipx(10, density, cScale), UiScale.ipx(4, density, cScale),
+                UiScale.ipx(6, density, cScale), UiScale.ipx(4, density, cScale));
+        UiScale.applyTextPx(list, 14, density, pScale);
+        list.setPadding(UiScale.ipx(10, density, pScale), UiScale.ipx(6, density, pScale),
+                UiScale.ipx(10, density, pScale), UiScale.ipx(6, density, pScale));
+        view.setUiScale(density, uiScale.diagramScale());
+        barKey = ""; // force movement bar rebuild with new bannerScale
+        updateButtons();
+        if (replay != null) render();
     }
 
     /** (Re)load MAP + SPaT for the selected dataset and restart the replay. */
@@ -192,7 +345,8 @@ public class IntersectionsActivity extends Activity {
         Button btn = new Button(this);
         btn.setAllCaps(false);
         btn.setOnClickListener(l);
-        bar.addView(btn, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1));
+        bar.addView(btn, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT, 1));
         return btn;
     }
 
@@ -242,6 +396,9 @@ public class IntersectionsActivity extends Activity {
         simButton.setText(sim ? "Sim on" : "Sim off");
         nearbyButton.setText(nearby ? "Nearby on" : "Nearby off");
         dataButton.setText(isLive() ? "Phone" : dataPrefix.isEmpty() ? "UDOT" : "My drive");
+        if (sizeButton != null) sizeButton.setText("Size " + UiScale.pct(uiScale.getOverall()));
+        if (hideBarButton != null) hideBarButton.setText("Hide ▴");
+        if (barToggleButton != null) barToggleButton.setText(barHidden ? "Controls ▾" : "Hide ▴");
     }
 
     // ── position ─────────────────────────────────────────────────────────
@@ -578,23 +735,30 @@ public class IntersectionsActivity extends Activity {
             if (!icons.containsKey(g)) { icons.put(g, new StringBuilder()); groups.add(g); }
             icons.get(g).append(c);
         }
-        String key = ixId + ":" + m.approach + ":" + icons;
+        float density = UiScale.stableDensity(this);
+        float bScale = uiScale.bannerScale();
+        String key = ixId + ":" + m.approach + ":" + icons + ":" + Math.round(bScale * 100f);
         if (!key.equals(barKey)) {
             barKey = key;
             movementBar.removeAllViews();
+            int padH = UiScale.ipx(4, density, bScale);
+            int padV = UiScale.ipx(6, density, bScale);
+            int mar = UiScale.ipx(2, density, bScale);
             for (int i = 0; i < groups.size(); i++) {
                 TextView cell = new TextView(this);
                 cell.setGravity(android.view.Gravity.CENTER);
                 cell.setTextColor(Color.WHITE);
                 cell.setTypeface(Typeface.DEFAULT_BOLD);
-                cell.setTextSize(18);
+                UiScale.applyTextPx(cell, 18, density, bScale);
                 cell.setLines(1);
-                cell.setPadding(8, 12, 8, 12);
+                cell.setPadding(padH, padV, padH, padV);
                 LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1);
-                lp.setMargins(4, 4, 4, 4);
+                lp.setMargins(mar, mar, mar, mar);
                 movementBar.addView(cell, lp);
             }
         }
+        int iconPx = UiScale.ipx(48, density, bScale);
+        int iconPad = UiScale.ipx(3, density, bScale);
         for (int i = 0; i < groups.size(); i++) {
             DriveLogic.GroupNow g = groupNow(ixId, groups.get(i));
             TextView cell = (TextView) movementBar.getChildAt(i);
@@ -602,11 +766,11 @@ public class IntersectionsActivity extends Activity {
             Integer yellow = replay.yellowTenths.get(ixId + ":" + groups.get(i));
             if ((g.state == 'G' || g.state == 'g') && yellow != null) timer += String.format(Locale.US, " Y%.0fs", yellow / 10.0); // learned clearance ahead
             String mv = icons.get(groups.get(i)).toString();
-            if (!mv.equals(cell.getTag())) { // icons only change with the approach
-                cell.setTag(mv);
-                int px = Math.round(56 * getResources().getDisplayMetrics().density);
-                cell.setCompoundDrawablesWithIntrinsicBounds(null, new MovementIcon(mv, px, Color.WHITE), null, null);
-                cell.setCompoundDrawablePadding(Math.round(4 * getResources().getDisplayMetrics().density));
+            String tag = mv + "@" + iconPx;
+            if (!tag.equals(cell.getTag())) { // icons only change with the approach or banner scale
+                cell.setTag(tag);
+                cell.setCompoundDrawablesWithIntrinsicBounds(null, new MovementIcon(mv, iconPx, Color.WHITE), null, null);
+                cell.setCompoundDrawablePadding(iconPad);
             }
             cell.setText(timer.replace(" s", "s"));
             cell.setBackgroundColor(g.state == 'U' ? Color.rgb(60, 60, 65) : darker(color(g.state)));
@@ -647,24 +811,31 @@ public class IntersectionsActivity extends Activity {
     /** No intersection to show: keep every section in place with placeholders. */
     private void show(String head, int bg, String unused, String status) {
         title.setText(head);
-        if (!barKey.equals("placeholder")) {
-            barKey = "placeholder";
+        float density = UiScale.stableDensity(this);
+        float bScale = uiScale.bannerScale();
+        String phKey = "placeholder:" + Math.round(bScale * 100f);
+        if (!barKey.equals(phKey)) {
+            barKey = phKey;
             movementBar.removeAllViews();
-            int px = Math.round(56 * getResources().getDisplayMetrics().density);
+            int px = UiScale.ipx(48, density, bScale);
+            int padH = UiScale.ipx(4, density, bScale);
+            int padV = UiScale.ipx(6, density, bScale);
+            int mar = UiScale.ipx(2, density, bScale);
+            int iconPad = UiScale.ipx(3, density, bScale);
             for (char mv : "LSR".toCharArray()) {
                 TextView cell = new TextView(this);
                 cell.setGravity(android.view.Gravity.CENTER);
                 cell.setTextColor(Color.rgb(120, 120, 125));
                 cell.setTypeface(Typeface.DEFAULT_BOLD);
-                cell.setTextSize(18);
+                UiScale.applyTextPx(cell, 18, density, bScale);
                 cell.setLines(1);
-                cell.setPadding(8, 12, 8, 12);
+                cell.setPadding(padH, padV, padH, padV);
                 cell.setBackgroundColor(Color.rgb(45, 45, 50));
                 cell.setCompoundDrawablesWithIntrinsicBounds(null, new MovementIcon(String.valueOf(mv), px, Color.rgb(90, 90, 95)), null, null);
-                cell.setCompoundDrawablePadding(Math.round(4 * getResources().getDisplayMetrics().density));
+                cell.setCompoundDrawablePadding(iconPad);
                 cell.setText("--");
                 LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1);
-                lp.setMargins(4, 4, 4, 4);
+                lp.setMargins(mar, mar, mar, mar);
                 movementBar.addView(cell, lp);
             }
         }

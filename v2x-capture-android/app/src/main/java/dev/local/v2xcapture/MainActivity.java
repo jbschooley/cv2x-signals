@@ -21,6 +21,7 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.pm.PackageManager;
+import android.content.res.Configuration;
 import android.graphics.Typeface;
 import android.hardware.usb.UsbDevice;
 import android.hardware.usb.UsbManager;
@@ -82,11 +83,14 @@ public class MainActivity extends Activity {
             "bursts", "cp_rej", "scan_us", "cp_us", "drain_us", "ovr", "floor");
 
     private final Handler ui = new Handler(Looper.getMainLooper());
+    private final UiScale uiScale = new UiScale();
     private static final String USB_PERMISSION = "dev.local.v2xcapture.USB_PERMISSION";
+    private LinearLayout rootCol;
     private TextView status;
-    private Button toggle;
+    private Button toggle, intersectionsBtn, sizeBtn;
     private CheckBox useUsb, rotateModes;
     private Spinner mt7921Preset;
+    private ArrayAdapter<Mt7921Link.Preset> presetAdapter;
     private UsbManager usb;
     private ReceiverLink usbLink; // UI thread only
     private final Runnable usbRetry = this::connectUsb;
@@ -231,11 +235,10 @@ public class MainActivity extends Activity {
                 mt7921WinCsv.printf(Locale.US, "%d,%.4f,%.4f%n", winSample, ratio, ratio - 1.0);
                 writeRecordRow(now, fix, seq, triggerUs / 1e6, 5915, rate, samples, mt7921CursorSamples * 4L);
                 mt7921CursorSamples += padSamples;
-                if ((++mt7921DiskWrites & 7L) == 0L) {
-                    mt7921Cs16.flush();
-                    mt7921WinCsv.flush();
-                    records.flush();
-                }
+                // Keep cs16, windows.csv, and records.csv in 1:1 lockstep even on sudden car power-off.
+                mt7921Cs16.flush();
+                mt7921WinCsv.flush();
+                records.flush();
             } catch (IOException e) {
                 state = "write failed: " + e.getMessage();
             }
@@ -317,18 +320,18 @@ public class MainActivity extends Activity {
         usbEvents.addAction(UsbManager.ACTION_USB_DEVICE_DETACHED);
         usbEvents.addAction(USB_PERMISSION);
         registerReceiver(usbReceiver, usbEvents, Context.RECEIVER_NOT_EXPORTED);
+        uiScale.load(this);
 
-        LinearLayout col = new LinearLayout(this);
-        col.setOrientation(LinearLayout.VERTICAL);
-        col.setPadding(32, 48, 32, 32);
+        rootCol = new LinearLayout(this);
+        rootCol.setOrientation(LinearLayout.VERTICAL);
         toggle = new Button(this);
         toggle.setText("Start recording");
         toggle.setOnClickListener(v -> { if (recording) stop(); else start(); });
         status = new TextView(this);
         status.setTypeface(Typeface.MONOSPACE);
-        status.setTextSize(13);
         status.setTextIsSelectable(true);
         ScrollView scroll = new ScrollView(this);
+        scroll.setFillViewport(true);
         scroll.addView(status);
         useUsb = new CheckBox(this);
         useUsb.setText("USB receiver (MT7921 stick or ESP32-C5 on USB-C)");
@@ -338,7 +341,23 @@ public class MainActivity extends Activity {
         rotateModes.setChecked(getPreferences(MODE_PRIVATE).getBoolean("rotateModes2", false));
         rotateModes.setOnCheckedChangeListener((box, on) -> getPreferences(MODE_PRIVATE).edit().putBoolean("rotateModes2", on).apply());
         mt7921Preset = new Spinner(this);
-        mt7921Preset.setAdapter(new ArrayAdapter<>(this, android.R.layout.simple_spinner_dropdown_item, Mt7921Link.Preset.values()));
+        presetAdapter = new ArrayAdapter<Mt7921Link.Preset>(
+                this, android.R.layout.simple_spinner_dropdown_item, Mt7921Link.Preset.values()) {
+            @Override
+            public View getView(int pos, View convert, android.view.ViewGroup parent) {
+                View v = super.getView(pos, convert, parent);
+                if (v instanceof TextView) UiScale.applyTextPx((TextView) v, 14, UiScale.stableDensity(MainActivity.this), uiScale.controlsScale());
+                return v;
+            }
+
+            @Override
+            public View getDropDownView(int pos, View convert, android.view.ViewGroup parent) {
+                View v = super.getDropDownView(pos, convert, parent);
+                if (v instanceof TextView) UiScale.applyTextPx((TextView) v, 14, UiScale.stableDensity(MainActivity.this), uiScale.controlsScale());
+                return v;
+            }
+        };
+        mt7921Preset.setAdapter(presetAdapter);
         String savedPreset = getPreferences(MODE_PRIVATE).getString("mt7921Preset2", Mt7921Link.Preset.GATE1_40M_CP32.name());
         Mt7921Link.Preset initialPreset = Mt7921Link.Preset.GATE1_40M_CP32;
         try { initialPreset = Mt7921Link.Preset.valueOf(savedPreset); } catch (IllegalArgumentException ignored) { }
@@ -353,17 +372,58 @@ public class MainActivity extends Activity {
             @Override
             public void onNothingSelected(AdapterView<?> parent) { }
         });
-        Button intersections = new Button(this);
-        intersections.setText("Drive view");
-        intersections.setOnClickListener(v -> startActivity(new android.content.Intent(this, IntersectionsActivity.class)));
-        col.addView(toggle);
-        col.addView(useUsb);
-        col.addView(rotateModes);
-        col.addView(mt7921Preset);
-        col.addView(intersections);
-        col.addView(scroll);
-        setContentView(col);
+        LinearLayout actionRow = new LinearLayout(this);
+        actionRow.setOrientation(LinearLayout.HORIZONTAL);
+        intersectionsBtn = new Button(this);
+        intersectionsBtn.setText("Drive view");
+        intersectionsBtn.setOnClickListener(v -> startActivity(new android.content.Intent(this, IntersectionsActivity.class)));
+        sizeBtn = new Button(this);
+        sizeBtn.setOnClickListener(v -> uiScale.showDialog(this, this::applyUiScale));
+        actionRow.addView(intersectionsBtn, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1));
+        actionRow.addView(sizeBtn, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1));
+        rootCol.addView(toggle);
+        rootCol.addView(useUsb);
+        rootCol.addView(rotateModes);
+        rootCol.addView(mt7921Preset);
+        rootCol.addView(actionRow);
+        rootCol.addView(scroll, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1));
+        setContentView(rootCol);
+        applyUiScale();
         render();
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        uiScale.load(this);
+        applyUiScale();
+    }
+
+    @Override
+    public void onConfigurationChanged(Configuration newConfig) {
+        super.onConfigurationChanged(newConfig);
+        applyUiScale();
+    }
+
+    private void applyUiScale() {
+        if (rootCol == null) return;
+        float density = UiScale.stableDensity(this);
+        float cScale = uiScale.controlsScale();
+        int pad = UiScale.ipx(10, density, cScale);
+        rootCol.setPadding(pad, pad, pad, pad);
+        int btnMinH = UiScale.ipx(40, density, cScale);
+        for (Button btn : new Button[]{toggle, intersectionsBtn, sizeBtn}) {
+            if (btn == null) continue;
+            UiScale.applyTextPx(btn, 14, density, cScale);
+            btn.setMinHeight(btnMinH);
+            btn.setMinimumHeight(btnMinH);
+        }
+        sizeBtn.setText("Display size " + UiScale.pct(uiScale.getOverall()));
+        UiScale.applyTextPx(useUsb, 13, density, cScale);
+        UiScale.applyTextPx(rotateModes, 13, density, cScale);
+        UiScale.applyTextPx(status, 13, density, cScale);
+        if (presetAdapter != null) presetAdapter.notifyDataSetChanged();
     }
 
     // ── start / stop ─────────────────────────────────────────────────────
