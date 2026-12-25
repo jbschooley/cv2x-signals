@@ -56,6 +56,7 @@ import java.util.Date;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import java.util.TreeMap;
 import java.util.UUID;
 import java.util.concurrent.ArrayBlockingQueue;
@@ -88,16 +89,18 @@ public class MainActivity extends Activity {
     private LinearLayout rootCol;
     private TextView status;
     private Button toggle, intersectionsBtn, sizeBtn;
-    private CheckBox useUsb, rotateModes;
+    private CheckBox useUsb, saveRecording, rotateModes;
     private Spinner mt7921Preset;
     private ArrayAdapter<Mt7921Link.Preset> presetAdapter;
     private UsbManager usb;
     private ReceiverLink usbLink; // UI thread only
     private final Runnable usbRetry = this::connectUsb;
+    private volatile boolean usbPermissionPending;
     private volatile boolean mt7921ForceUsbReset;
     private volatile int mt7921WatchdogResets;
     private static final int MAX_WATCHDOG_RESETS = 5;
     private boolean ble; // BLE scanning this session (off when Bluetooth is off and USB is used)
+    private boolean pendingOpenDriveView;
 
     private BluetoothAdapter adapter;
     private LocationManager locations;
@@ -109,9 +112,10 @@ public class MainActivity extends Activity {
     /** Receivers by BLE address; touched from BLE binder threads and the UI thread. */
     private final Map<String, Receiver> receivers = Collections.synchronizedMap(new TreeMap<>());
 
-    /** One connected (or reconnecting) receiver and its files. */
+    /** One connected (or reconnecting) receiver and its optional recording files. */
     private final class Receiver implements UsbLink.Sink, Mt7921Link.Sink {
         final String addr;
+        final boolean saveToDisk;
         final File dir;
         final ItsqParser parser = new ItsqParser();
         BluetoothGatt gatt;
@@ -125,13 +129,18 @@ public class MainActivity extends Activity {
         byte[] zeroPad;
         String lastStats = "";
 
-        Receiver(String addr) throws IOException {
+        Receiver(String addr, boolean saveToDisk) throws IOException {
             this.addr = addr;
-            dir = new File(sessionDir, addr.replace(":", ""));
-            if (!dir.isDirectory() && !dir.mkdirs()) throw new IOException("mkdirs failed: " + dir);
-            raw = new FileOutputStream(new File(dir, "raw.bin"), true);
-            records = writer("records.csv", "host_utc,seq,esp_uptime_s,mhz,sample_rate,samples,raw_offset,lat,lon,gps_acc_m,speed_mps");
-            stats = writer("stats.csv", "host_utc,stats");
+            this.saveToDisk = saveToDisk;
+            if (saveToDisk && sessionDir != null) {
+                dir = new File(sessionDir, addr.replace(":", ""));
+                if (!dir.isDirectory() && !dir.mkdirs()) throw new IOException("mkdirs failed: " + dir);
+                raw = new FileOutputStream(new File(dir, "raw.bin"), true);
+                records = writer("records.csv", "host_utc,seq,esp_uptime_s,mhz,sample_rate,samples,raw_offset,lat,lon,gps_acc_m,speed_mps");
+                stats = writer("stats.csv", "host_utc,stats");
+            } else {
+                dir = null;
+            }
         }
 
         private PrintWriter writer(String name, String header) throws IOException {
@@ -160,13 +169,15 @@ public class MainActivity extends Activity {
 
         @Override
         public synchronized int onData(byte[] value) {
-            if (raw == null) return 0;
-            try {
-                raw.write(value);
-                raw.flush();
-            } catch (IOException e) {
-                state = "write failed: " + e.getMessage();
-                return 0;
+            if (saveToDisk) {
+                if (raw == null) return 0;
+                try {
+                    raw.write(value);
+                    raw.flush();
+                } catch (IOException e) {
+                    state = "write failed: " + e.getMessage();
+                    return 0;
+                }
             }
             bytes += value.length;
             List<ItsqParser.Record> done = parser.feed(value);
@@ -175,16 +186,16 @@ public class MainActivity extends Activity {
                 if (lastSeq >= 0 && r.seq != lastSeq + 1) gaps++;
                 lastSeq = r.seq;
                 count++;
-                writeRecordRow(r.seq, r.uptimeUs / 1e6, r.mhz, r.sampleRate, r.samples, r.streamOffset);
+                if (records != null) writeRecordRow(r.seq, r.uptimeUs / 1e6, r.mhz, r.sampleRate, r.samples, r.streamOffset);
             }
-            records.flush();
+            if (records != null) records.flush();
             return done.size();
         }
 
         @Override
         public synchronized void onMt7921Burst(byte[] cs16, int samples, int rate, int burstId, long triggerUs,
                                                long winEnergy, long noiseFloor, int flags, int cpScoreQ8, int cs8Shift) {
-            if (records == null) return;
+            if (saveToDisk && records == null) return;
             LiveDecoder.offerCs16(cs16, rate, triggerUs);
             mt7921WatchdogResets = 0;
             int padSamples = (rate / 1000) * 8 / 5;
@@ -195,6 +206,7 @@ public class MainActivity extends Activity {
             lastSeq = seq;
             count++;
             bytes += keepBytes;
+            if (!saveToDisk) return;
             if (mt7921DiskIo == null) {
                 mt7921DiskIo = new ThreadPoolExecutor(
                         1, 1, 0L, TimeUnit.MILLISECONDS,
@@ -246,9 +258,10 @@ public class MainActivity extends Activity {
 
         @Override
         public synchronized void onStats(String s) {
-            if (stats == null) return;
-            stats.println(Instant.now() + ",\"" + s.trim() + "\"");
-            stats.flush();
+            if (stats != null) {
+                stats.println(Instant.now() + ",\"" + s.trim() + "\"");
+                stats.flush();
+            }
             StringBuilder out = new StringBuilder();
             for (String kv : s.split(";")) {
                 String k = kv.contains("=") ? kv.substring(0, kv.indexOf('=')) : kv;
@@ -336,6 +349,13 @@ public class MainActivity extends Activity {
         useUsb = new CheckBox(this);
         useUsb.setText("USB receiver (MT7921 stick or ESP32-C5 on USB-C)");
         useUsb.setChecked(true);
+        saveRecording = new CheckBox(this);
+        saveRecording.setText("Save recording to disk (uncheck for live Drive view only)");
+        saveRecording.setChecked(getPreferences(MODE_PRIVATE).getBoolean("saveRecording", false));
+        saveRecording.setOnCheckedChangeListener((box, on) -> {
+            getPreferences(MODE_PRIVATE).edit().putBoolean("saveRecording", on).apply();
+            updateToggleLabel();
+        });
         rotateModes = new CheckBox(this);
         rotateModes.setText("Test: alternate capture modes every 30 s (V2XRX D1, gap-free V2XC)");
         rotateModes.setChecked(getPreferences(MODE_PRIVATE).getBoolean("rotateModes2", false));
@@ -376,21 +396,44 @@ public class MainActivity extends Activity {
         actionRow.setOrientation(LinearLayout.HORIZONTAL);
         intersectionsBtn = new Button(this);
         intersectionsBtn.setText("Drive view");
-        intersectionsBtn.setOnClickListener(v -> startActivity(new android.content.Intent(this, IntersectionsActivity.class)));
+        intersectionsBtn.setOnClickListener(v -> openDriveView());
         sizeBtn = new Button(this);
         sizeBtn.setOnClickListener(v -> uiScale.showDialog(this, this::applyUiScale));
         actionRow.addView(intersectionsBtn, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1));
         actionRow.addView(sizeBtn, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1));
         rootCol.addView(toggle);
         rootCol.addView(useUsb);
+        rootCol.addView(saveRecording);
         rootCol.addView(rotateModes);
         rootCol.addView(mt7921Preset);
         rootCol.addView(actionRow);
         rootCol.addView(scroll, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, 0, 1));
         setContentView(rootCol);
+        updateToggleLabel();
         applyUiScale();
         render();
+        if (UsbManager.ACTION_USB_DEVICE_ATTACHED.equals(getIntent().getAction())
+                && useUsb.isChecked()
+                && checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED) {
+            start();
+        }
+    }
+
+    private void updateToggleLabel() {
+        if (toggle == null) return;
+        boolean save = saveRecording != null && saveRecording.isChecked();
+        if (recording) toggle.setText(sessionDir != null ? "Stop recording" : "Stop live");
+        else toggle.setText(save ? "Start recording" : "Start live (no save)");
+    }
+
+    private void openDriveView() {
+        if (!recording && (useUsb.isChecked() || (adapter != null && adapter.isEnabled()))) {
+            pendingOpenDriveView = true;
+            if (!start()) return; // waiting for runtime permission callback
+            pendingOpenDriveView = false;
+        }
+        startActivity(new android.content.Intent(this, IntersectionsActivity.class));
     }
 
     @Override
@@ -421,6 +464,7 @@ public class MainActivity extends Activity {
         }
         sizeBtn.setText("Display size " + UiScale.pct(uiScale.getOverall()));
         UiScale.applyTextPx(useUsb, 13, density, cScale);
+        if (saveRecording != null) UiScale.applyTextPx(saveRecording, 13, density, cScale);
         UiScale.applyTextPx(rotateModes, 13, density, cScale);
         UiScale.applyTextPx(status, 13, density, cScale);
         if (presetAdapter != null) presetAdapter.notifyDataSetChanged();
@@ -428,34 +472,43 @@ public class MainActivity extends Activity {
 
     // ── start / stop ─────────────────────────────────────────────────────
 
-    private void start() {
-        for (String p : PERMS) {
+    private boolean start() {
+        ble = adapter != null && adapter.isEnabled();
+        String[] needed = ble ? PERMS : new String[]{Manifest.permission.ACCESS_FINE_LOCATION};
+        for (String p : needed) {
             if (checkSelfPermission(p) != PackageManager.PERMISSION_GRANTED) {
-                requestPermissions(PERMS, 1);
-                return;
+                requestPermissions(needed, 1);
+                return false;
             }
         }
-        ble = adapter != null && adapter.isEnabled();
-        if (!ble && !useUsb.isChecked()) { setNote("turn Bluetooth on first"); return; }
-        String ts = new SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(new Date());
-        sessionDir = new File(getExternalFilesDir(null), "captures/" + ts);
+        if (!ble && !useUsb.isChecked()) { setNote("turn Bluetooth on first"); return false; }
+        boolean save = saveRecording != null && saveRecording.isChecked();
+        if (save) {
+            String ts = new SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(new Date());
+            sessionDir = new File(getExternalFilesDir(null), "captures/" + ts);
+        } else {
+            sessionDir = null;
+        }
         receivers.clear();
         mt7921ForceUsbReset = false;
         mt7921WatchdogResets = 0;
+        usbPermissionPending = false;
         recording = true;
-        toggle.setText("Stop recording");
+        updateToggleLabel();
         try {
             locations.requestLocationUpdates(LocationManager.GPS_PROVIDER, 1000, 0, gpsListener, Looper.getMainLooper());
         } catch (SecurityException ignored) { }
-        if (ble) scan(); else setNote("Bluetooth off: USB receiver only");
+        if (ble) scan(); else setNote(save ? "recording USB receiver only" : "live USB receiver (not saving)");
         if (useUsb.isChecked()) connectUsb();
         ui.postDelayed(statsPoll, 5000);
         ui.postDelayed(tick, 1000);
+        return true;
     }
 
     private void stop() {
         recording = false;
-        toggle.setText("Start recording");
+        usbPermissionPending = false;
+        updateToggleLabel();
         ui.removeCallbacks(statsPoll);
         ui.removeCallbacks(rescan);
         ui.removeCallbacks(tick);
@@ -481,13 +534,28 @@ public class MainActivity extends Activity {
     @Override
     protected void onNewIntent(Intent intent) { // plugged in while this screen was on top (singleTop)
         super.onNewIntent(intent);
-        if (recording && useUsb.isChecked()) connectUsb();
+        setIntent(intent);
+        if (recording && useUsb.isChecked()) {
+            connectUsb();
+        } else if (UsbManager.ACTION_USB_DEVICE_ATTACHED.equals(intent.getAction())
+                && useUsb.isChecked()
+                && checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED) {
+            start();
+        }
     }
 
     @Override
     public void onRequestPermissionsResult(int code, String[] perms, int[] results) {
-        for (int r : results) if (r != PackageManager.PERMISSION_GRANTED) { setNote("permissions denied"); return; }
-        start();
+        for (int r : results) if (r != PackageManager.PERMISSION_GRANTED) {
+            pendingOpenDriveView = false;
+            setNote("permissions denied");
+            return;
+        }
+        boolean started = start();
+        if (started && pendingOpenDriveView) {
+            pendingOpenDriveView = false;
+            startActivity(new android.content.Intent(this, IntersectionsActivity.class));
+        }
     }
 
     // ── USB ──────────────────────────────────────────────────────────────
@@ -506,20 +574,24 @@ public class MainActivity extends Activity {
         }
         if (dev == null) return;
         if (!usb.hasPermission(dev)) {
+            if (usbPermissionPending) return;
+            usbPermissionPending = true;
             Intent i = new Intent(USB_PERMISSION).setPackage(getPackageName());
             usb.requestPermission(dev, PendingIntent.getBroadcast(this, 0, i, PendingIntent.FLAG_MUTABLE));
             return;
         }
+        usbPermissionPending = false;
+        boolean save = sessionDir != null;
         Receiver r;
         synchronized (receivers) {
             Receiver old = receivers.get("usb");
             try {
-                r = new Receiver("usb");
+                r = new Receiver("usb", save);
             } catch (IOException e) {
                 setNote("cannot open files for usb: " + e.getMessage());
                 return;
             }
-            if (old != null && old.dir.equals(r.dir)) {
+            if (old != null && old.saveToDisk == r.saveToDisk && Objects.equals(old.dir, r.dir)) {
                 r.count = old.count;
                 r.gaps = old.gaps;
                 r.lastSeq = old.lastSeq;
@@ -552,9 +624,15 @@ public class MainActivity extends Activity {
             UsbDevice dev = i.getParcelableExtra(UsbManager.EXTRA_DEVICE, UsbDevice.class);
             if (!isUsbReceiver(dev)) return;
             if (UsbManager.ACTION_USB_DEVICE_DETACHED.equals(i.getAction())) {
+                usbPermissionPending = false;
                 if (usbLink != null && dev.equals(usbLink.getDevice())) usbLink.detach(); // files closed by the link
-            } else if (USB_PERMISSION.equals(i.getAction()) && !i.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false)) {
-                setNote("USB permission denied");
+            } else if (USB_PERMISSION.equals(i.getAction())) {
+                usbPermissionPending = false;
+                if (!i.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false)) {
+                    setNote("USB permission denied");
+                } else if (recording && useUsb.isChecked()) {
+                    connectUsb();
+                }
             } else if (recording && useUsb.isChecked()) {
                 connectUsb();
             }
@@ -592,8 +670,9 @@ public class MainActivity extends Activity {
                 r = receivers.get(addr);
                 if (r != null && r.gatt != null) return; // already connected or connecting
                 try {
-                    if (r == null) { r = new Receiver(addr); receivers.put(addr, r); }
-                    else { r.close(); Receiver fresh = new Receiver(addr); fresh.count = r.count; fresh.gaps = r.gaps;
+                    boolean save = sessionDir != null;
+                    if (r == null) { r = new Receiver(addr, save); receivers.put(addr, r); }
+                    else { r.close(); Receiver fresh = new Receiver(addr, save); fresh.count = r.count; fresh.gaps = r.gaps;
                            fresh.lastSeq = r.lastSeq; fresh.bytes = r.bytes; receivers.put(addr, fresh); r = fresh; }
                 } catch (IOException e) {
                     setNote("cannot open files for " + addr + ": " + e.getMessage());
@@ -730,7 +809,7 @@ public class MainActivity extends Activity {
             }
         }
         sb.append(String.format(Locale.US, "%nfiles%n%s%n%nClose the V2X2MAP app first: each receiver only serves one connection.",
-                sessionDir == null ? "-" : sessionDir.getAbsolutePath()));
+                sessionDir == null ? (recording ? "not saving (live only)" : "-") : sessionDir.getAbsolutePath()));
         if (!recording && useUsb.isChecked() && usb != null) {
             for (UsbDevice d : usb.getDeviceList().values()) {
                 if (Mt7921Link.isReceiver(d)) sb.append("\n\nMT7921 USB receiver plugged in.");

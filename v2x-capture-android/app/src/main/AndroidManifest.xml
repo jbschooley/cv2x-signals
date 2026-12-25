@@ -7,8 +7,10 @@
     <!-- ESPsoup receiver on USB-C (USB OTG host mode) -->
     <uses-feature android:name="android.hardware.usb.host" android:required="false" />
     <application
+        android:icon="@mipmap/ic_launcher"
         android:label="V2X Capture"
         android:resizeableActivity="true"
+        android:roundIcon="@mipmap/ic_launcher_round"
         android:theme="@android:style/Theme.DeviceDefault">
         <activity
             android:name=".MainActivity"
