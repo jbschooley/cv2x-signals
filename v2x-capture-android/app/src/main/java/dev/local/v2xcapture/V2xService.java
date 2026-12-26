@@ -34,7 +34,10 @@ import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
 import android.os.ParcelUuid;
+import android.os.SystemClock;
 import android.util.Log;
+import org.json.JSONException;
+import org.json.JSONObject;
 import java.io.BufferedOutputStream;
 import java.io.File;
 import java.io.FileOutputStream;
@@ -68,6 +71,7 @@ public class V2xService extends Service {
 
     static final String PREFS = "MainActivity";
     static final String KEY_USE_USB = "useUsb";
+    static final String KEY_RECORDING_MODE = "recordingMode";
     static final String KEY_SAVE_RECORDING = "saveRecording";
     static final String KEY_ROTATE_MODES = "rotateModes2";
     static final String KEY_MT7921_PRESET = "mt7921Preset3";
@@ -91,6 +95,7 @@ public class V2xService extends Service {
 
     static volatile boolean active = false;
     static volatile boolean savingToDisk = false;
+    static volatile CaptureGuardrails.RecordingMode activeMode = CaptureGuardrails.RecordingMode.DECODED_ONLY;
     private static volatile V2xService instance;
     private static volatile StatusListener statusListener;
 
@@ -132,6 +137,10 @@ public class V2xService extends Service {
     private boolean useUsb = true;
     private boolean rotateModes;
     private Mt7921Link.Preset preset = Mt7921Link.Preset.GATE1_40M;
+    private CaptureGuardrails guardrails = new CaptureGuardrails(CaptureGuardrails.RecordingMode.DECODED_ONLY, 0);
+    private final Object decodedLogLock = new Object();
+    private PrintWriter decodedLog, gpsLog;
+    private long decodedSpatCount, decodedMapCount, lastGpsLogMs;
     private volatile Location lastFix;
     private File sessionDir;
     private String note = "idle";
@@ -139,29 +148,33 @@ public class V2xService extends Service {
 
     private final class Receiver implements UsbLink.Sink, Mt7921Link.Sink {
         final String addr;
-        final boolean saveToDisk;
+        final boolean saveLogs;
+        final boolean saveRawIq;
         final File dir;
         final ItsqParser parser = new ItsqParser();
         BluetoothGatt gatt;
         OutputStream raw, mt7921Cs16;
         PrintWriter records, stats, mt7921WinCsv;
         volatile String state = "connecting";
-        long count, gaps, lastSeq = -1, bytes, mt7921CursorSamples, mt7921DiskDropped;
+        long count, gaps, lastSeq = -1, bytes, mt7921CursorSamples, mt7921DiskDropped, lastStatsLogMs;
         Mt7921Timeline mt7921Timeline = new Mt7921Timeline();
         ThreadPoolExecutor mt7921DiskIo;
         byte[] zeroPad;
         String lastStats = "";
         ReceiverLink link;
 
-        Receiver(String addr, boolean saveToDisk) throws IOException {
+        Receiver(String addr, boolean saveLogs, boolean saveRawIq) throws IOException {
             this.addr = addr;
-            this.saveToDisk = saveToDisk;
-            if (saveToDisk && sessionDir != null) {
+            this.saveLogs = saveLogs;
+            this.saveRawIq = saveRawIq;
+            if (saveLogs && sessionDir != null) {
                 dir = new File(sessionDir, addr.replace(":", ""));
                 if (!dir.isDirectory() && !dir.mkdirs()) throw new IOException("mkdirs failed: " + dir);
-                raw = new FileOutputStream(new File(dir, "raw.bin"), true);
-                records = writer("records.csv", "host_utc,seq,esp_uptime_s,mhz,sample_rate,samples,raw_offset,lat,lon,gps_acc_m,speed_mps");
                 stats = writer("stats.csv", "host_utc,stats");
+                if (saveRawIq) {
+                    raw = new FileOutputStream(new File(dir, "raw.bin"), true);
+                    records = writer("records.csv", "host_utc,seq,esp_uptime_s,mhz,sample_rate,samples,raw_offset,lat,lon,gps_acc_m,speed_mps");
+                }
             } else {
                 dir = null;
             }
@@ -187,14 +200,15 @@ public class V2xService extends Service {
 
         @Override
         public synchronized int onData(byte[] value) {
-            if (saveToDisk) {
-                if (raw == null) return 0;
+            boolean writeRaw = saveRawIq && raw != null && guardrails.allowRawWrite(SystemClock.elapsedRealtime(), value.length);
+            if (writeRaw) {
                 try {
                     raw.write(value);
                     raw.flush();
+                    guardrails.recordRawBytes(value.length);
                 } catch (IOException e) {
                     state = "write failed: " + e.getMessage();
-                    return 0;
+                    writeRaw = false;
                 }
             }
             bytes += value.length;
@@ -204,16 +218,15 @@ public class V2xService extends Service {
                 if (lastSeq >= 0 && r.seq != lastSeq + 1) gaps++;
                 lastSeq = r.seq;
                 count++;
-                if (records != null) writeRecordRow(Instant.now(), lastFix, r.seq, r.uptimeUs / 1e6, r.mhz, r.sampleRate, r.samples, r.streamOffset);
+                if (writeRaw && records != null) writeRecordRow(Instant.now(), lastFix, r.seq, r.uptimeUs / 1e6, r.mhz, r.sampleRate, r.samples, r.streamOffset);
             }
-            if (records != null) records.flush();
+            if (writeRaw && records != null) records.flush();
             return done.size();
         }
 
         @Override
         public synchronized void onMt7921Burst(byte[] cs16, int samples, int rate, int burstId, long triggerUs,
                                                long winEnergy, long noiseFloor, int flags, int cpScoreQ8, int cs8Shift) {
-            if (saveToDisk && records == null) return;
             LiveDecoder.offerCs16(cs16, rate, triggerUs);
             mt7921WatchdogResets = 0;
             int padSamples = (rate / 1000) * 8 / 5;
@@ -224,7 +237,9 @@ public class V2xService extends Service {
             lastSeq = seq;
             count++;
             bytes += keepBytes;
-            if (!saveToDisk) return;
+            if (!saveRawIq || records == null) return;
+            if (!guardrails.allowRawWrite(SystemClock.elapsedRealtime(), padBytes)) return;
+            guardrails.recordRawBytes(padBytes);
             if (mt7921DiskIo == null) {
                 mt7921DiskIo = new ThreadPoolExecutor(
                         1, 1, 0L, TimeUnit.MILLISECONDS,
@@ -275,8 +290,13 @@ public class V2xService extends Service {
         @Override
         public synchronized void onStats(String s) {
             if (stats != null) {
-                stats.println(Instant.now() + ",\"" + s.trim() + "\"");
-                stats.flush();
+                long nowMs = SystemClock.elapsedRealtime();
+                // In decoded-only mode throttle stats.csv to 1 line / 5s (~60 KB/hr) to minimize flash wear
+                if (saveRawIq || nowMs - lastStatsLogMs >= 5000) {
+                    lastStatsLogMs = nowMs;
+                    stats.println(Instant.now() + ",\"" + s.trim() + "\"");
+                    stats.flush();
+                }
             }
             StringBuilder out = new StringBuilder();
             for (String kv : s.split(";")) {
@@ -419,11 +439,81 @@ public class V2xService extends Service {
     private void loadPrefs() {
         SharedPreferences sp = getSharedPreferences(PREFS, MODE_PRIVATE);
         useUsb = sp.getBoolean(KEY_USE_USB, true);
-        savingToDisk = sp.getBoolean(KEY_SAVE_RECORDING, false);
+        CaptureGuardrails.RecordingMode mode = CaptureGuardrails.RecordingMode.parse(sp.getString(KEY_RECORDING_MODE, null));
+        activeMode = mode;
+        guardrails = new CaptureGuardrails(mode, SystemClock.elapsedRealtime());
+        savingToDisk = guardrails.savesRawIq();
         rotateModes = sp.getBoolean(KEY_ROTATE_MODES, false);
         String savedPreset = sp.getString(KEY_MT7921_PRESET, Mt7921Link.Preset.GATE1_40M.name());
         preset = Mt7921Link.Preset.GATE1_40M;
         try { preset = Mt7921Link.Preset.valueOf(savedPreset); } catch (IllegalArgumentException ignored) { }
+    }
+
+    private void openSessionLogs() {
+        synchronized (decodedLogLock) {
+            closeSessionLogsLocked();
+            decodedSpatCount = 0;
+            decodedMapCount = 0;
+            lastGpsLogMs = 0;
+            if (sessionDir == null) return;
+            if (!sessionDir.isDirectory() && !sessionDir.mkdirs()) return;
+            try {
+                File df = new File(sessionDir, "decoded.csv");
+                boolean dFresh = !df.exists();
+                decodedLog = new PrintWriter(new FileOutputStream(df, true), false, StandardCharsets.UTF_8);
+                if (dFresh) {
+                    decodedLog.println("host_utc,type,intersection_id,lat,lon,speed_mps,summary");
+                    decodedLog.flush();
+                }
+                File gf = new File(sessionDir, "gps.csv");
+                boolean gFresh = !gf.exists();
+                gpsLog = new PrintWriter(new FileOutputStream(gf, true), false, StandardCharsets.UTF_8);
+                if (gFresh) {
+                    gpsLog.println("host_utc,lat,lon,acc_m,speed_mps,bearing");
+                    gpsLog.flush();
+                }
+            } catch (IOException ignored) { }
+        }
+    }
+
+    private void closeSessionLogsLocked() {
+        if (decodedLog != null) { decodedLog.flush(); decodedLog.close(); decodedLog = null; }
+        if (gpsLog != null) { gpsLog.flush(); gpsLog.close(); gpsLog = null; }
+    }
+
+    private void onDecodedMessage(JSONObject o) {
+        try {
+            String type;
+            int ixId;
+            String summary;
+            if (o.has("spat")) {
+                JSONObject s = o.getJSONObject("spat");
+                type = "SPAT";
+                ixId = s.optInt("id", -1);
+                summary = s.optString("groups", "");
+            } else if (o.has("map")) {
+                JSONObject m = o.getJSONObject("map");
+                type = "MAP";
+                ixId = m.optInt("id", -1);
+                summary = m.optString("name", "");
+            } else {
+                return;
+            }
+            Location fix = lastFix;
+            synchronized (decodedLogLock) {
+                if ("SPAT".equals(type)) decodedSpatCount++;
+                else decodedMapCount++;
+                if (decodedLog != null) {
+                    decodedLog.printf(Locale.US, "%s,%s,%d,%s,%s,%s,\"%s\"%n",
+                            Instant.now(), type, ixId,
+                            fix == null ? "" : String.format(Locale.US, "%.6f", fix.getLatitude()),
+                            fix == null ? "" : String.format(Locale.US, "%.6f", fix.getLongitude()),
+                            fix == null ? "" : String.format(Locale.US, "%.1f", fix.getSpeed()),
+                            summary.replace('"', '\''));
+                    decodedLog.flush();
+                }
+            }
+        } catch (JSONException ignored) { }
     }
 
     private void startSession() {
@@ -435,11 +525,14 @@ public class V2xService extends Service {
             setNote("turn Bluetooth or USB receiver on first");
             return;
         }
-        if (savingToDisk) {
+        if (guardrails.savesDecodedLogs()) {
             String ts = new SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(new Date());
             sessionDir = new File(getExternalFilesDir(null), "captures/" + ts);
+            openSessionLogs();
+            LiveDecoder.start(this, new File(getFilesDir(), "maps_cache.json"), this::onDecodedMessage);
         } else {
             sessionDir = null;
+            synchronized (decodedLogLock) { closeSessionLogsLocked(); }
         }
         receivers.clear();
         mt7921ForceUsbReset = false;
@@ -451,7 +544,9 @@ public class V2xService extends Service {
             catch (SecurityException ignored) { }
         }
         if (ble) scan();
-        else setNote(savingToDisk ? "recording USB receiver only" : "live USB receiver (not saving)");
+        else if (guardrails.savesRawIq()) setNote("raw IQ debug capture (2 GB cap, auto-pause parked)");
+        else if (guardrails.savesDecodedLogs()) setNote("live USB receiver (decoded messages log only)");
+        else setNote("live USB receiver (RAM only — 0 disk writes)");
         if (useUsb) connectUsb();
         ui.removeCallbacks(statsPoll);
         ui.removeCallbacks(tick);
@@ -469,6 +564,7 @@ public class V2xService extends Service {
         ui.removeCallbacks(rescan);
         ui.removeCallbacks(tick);
         ui.removeCallbacks(usbRetry);
+        LiveDecoder.stop(this);
         if (locations != null) {
             try { locations.removeUpdates(gpsListener); } catch (SecurityException ignored) { }
         }
@@ -479,6 +575,7 @@ public class V2xService extends Service {
                 else { r.close(); r.state = "stopped"; }
             }
         }
+        synchronized (decodedLogLock) { closeSessionLogsLocked(); }
         setNote("stopped");
     }
 
@@ -502,17 +599,18 @@ public class V2xService extends Service {
             return;
         }
         usbPermissionPending = false;
-        boolean save = sessionDir != null;
+        boolean saveLogs = sessionDir != null && guardrails.savesDecodedLogs();
+        boolean saveRaw = sessionDir != null && guardrails.savesRawIq();
         Receiver r;
         synchronized (receivers) {
             Receiver old = receivers.get("usb");
             try {
-                r = new Receiver("usb", save);
+                r = new Receiver("usb", saveLogs, saveRaw);
             } catch (IOException e) {
                 setNote("cannot open files for usb: " + e.getMessage());
                 return;
             }
-            if (old != null && old.saveToDisk == r.saveToDisk && Objects.equals(old.dir, r.dir)) {
+            if (old != null && old.saveLogs == r.saveLogs && old.saveRawIq == r.saveRawIq && Objects.equals(old.dir, r.dir)) {
                 r.count = old.count;
                 r.gaps = old.gaps;
                 r.lastSeq = old.lastSeq;
@@ -590,11 +688,12 @@ public class V2xService extends Service {
                 r = receivers.get(addr);
                 if (r != null && r.gatt != null) return;
                 try {
-                    boolean save = sessionDir != null;
-                    if (r == null) { r = new Receiver(addr, save); receivers.put(addr, r); }
+                    boolean saveLogs = sessionDir != null && guardrails.savesDecodedLogs();
+                    boolean saveRaw = sessionDir != null && guardrails.savesRawIq();
+                    if (r == null) { r = new Receiver(addr, saveLogs, saveRaw); receivers.put(addr, r); }
                     else {
                         r.close();
-                        Receiver fresh = new Receiver(addr, save);
+                        Receiver fresh = new Receiver(addr, saveLogs, saveRaw);
                         fresh.count = r.count; fresh.gaps = r.gaps; fresh.lastSeq = r.lastSeq; fresh.bytes = r.bytes;
                         receivers.put(addr, fresh);
                         r = fresh;
@@ -707,7 +806,24 @@ public class V2xService extends Service {
         }
     };
 
-    private final LocationListener gpsListener = loc -> lastFix = loc;
+    private final LocationListener gpsListener = loc -> {
+        lastFix = loc;
+        long nowMs = SystemClock.elapsedRealtime();
+        boolean hasSpeed = loc.hasSpeed();
+        float spd = hasSpeed ? loc.getSpeed() : 0f;
+        guardrails.onLocation(spd, hasSpeed, nowMs);
+        // Log 1 breadcrumb every 5s while moving (or first fix) so parked idle writes 0 lines
+        synchronized (decodedLogLock) {
+            if (gpsLog != null && (lastGpsLogMs == 0 || (spd > 0.5f && nowMs - lastGpsLogMs >= 5000))) {
+                lastGpsLogMs = nowMs;
+                gpsLog.printf(Locale.US, "%s,%.6f,%.6f,%.0f,%.1f,%.1f%n",
+                        Instant.now(), loc.getLatitude(), loc.getLongitude(),
+                        loc.hasAccuracy() ? loc.getAccuracy() : 0f,
+                        spd, loc.hasBearing() ? loc.getBearing() : 0f);
+                gpsLog.flush();
+            }
+        }
+    };
 
     private void setNote(String s) {
         note = s;
@@ -721,8 +837,12 @@ public class V2xService extends Service {
 
     private String buildStatusText(boolean useUsbChecked) {
         Location fix = lastFix;
+        long nowMs = SystemClock.elapsedRealtime();
         StringBuilder sb = new StringBuilder();
-        sb.append(String.format(Locale.US, "%s%ngps  %s%n", note,
+        sb.append(String.format(Locale.US, "%s%nlogging  %s%ndecoded  SPaT=%d  MAP=%d%ngps  %s%n",
+                note,
+                active ? guardrails.statusSummary(nowMs) : "idle",
+                decodedSpatCount, decodedMapCount,
                 fix == null ? "no fix" : String.format(Locale.US, "%.5f, %.5f ±%.0fm", fix.getLatitude(), fix.getLongitude(), fix.getAccuracy())));
         synchronized (receivers) {
             if (receivers.isEmpty()) sb.append("\nno receivers yet\n");
@@ -734,7 +854,7 @@ public class V2xService extends Service {
             }
         }
         sb.append(String.format(Locale.US, "%nfiles%n%s%n%nClose the V2X2MAP app first: each receiver only serves one connection.",
-                sessionDir == null ? (active ? "not saving (live only)" : "-") : sessionDir.getAbsolutePath()));
+                sessionDir == null ? (active ? "not saving (RAM only)" : "-") : sessionDir.getAbsolutePath()));
         if (!active) appendUsbHint(this, sb, useUsbChecked);
         return sb.toString();
     }

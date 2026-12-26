@@ -43,8 +43,9 @@ public class MainActivity extends Activity {
     private LinearLayout rootCol;
     private TextView status;
     private Button toggle, intersectionsBtn, sizeBtn, overlayPreviewBtn;
-    private CheckBox useUsb, saveRecording, rotateModes, overlayEnabled;
-    private Spinner mt7921Preset;
+    private CheckBox useUsb, rotateModes, overlayEnabled;
+    private Spinner recordingMode, mt7921Preset;
+    private ArrayAdapter<CaptureGuardrails.RecordingMode> recordingModeAdapter;
     private ArrayAdapter<Mt7921Link.Preset> presetAdapter;
     private BluetoothAdapter adapter;
     private String localNote = "";
@@ -88,12 +89,37 @@ public class MainActivity extends Activity {
         useUsb.setChecked(prefs().getBoolean(V2xService.KEY_USE_USB, true));
         useUsb.setOnCheckedChangeListener((box, on) -> prefs().edit().putBoolean(V2xService.KEY_USE_USB, on).apply());
 
-        saveRecording = new CheckBox(this);
-        saveRecording.setText("Save recording to disk (uncheck for live Drive view only)");
-        saveRecording.setChecked(prefs().getBoolean(V2xService.KEY_SAVE_RECORDING, false));
-        saveRecording.setOnCheckedChangeListener((box, on) -> {
-            prefs().edit().putBoolean(V2xService.KEY_SAVE_RECORDING, on).apply();
-            updateToggleLabel();
+        recordingMode = new Spinner(this);
+        recordingModeAdapter = new ArrayAdapter<CaptureGuardrails.RecordingMode>(
+                this, android.R.layout.simple_spinner_dropdown_item, CaptureGuardrails.RecordingMode.values()) {
+            @Override
+            public View getView(int pos, View convert, android.view.ViewGroup parent) {
+                View v = super.getView(pos, convert, parent);
+                if (v instanceof TextView) UiScale.applyTextPx((TextView) v, 14, UiScale.stableDensity(MainActivity.this), uiScale.controlsScale());
+                return v;
+            }
+
+            @Override
+            public View getDropDownView(int pos, View convert, android.view.ViewGroup parent) {
+                View v = super.getDropDownView(pos, convert, parent);
+                if (v instanceof TextView) UiScale.applyTextPx((TextView) v, 14, UiScale.stableDensity(MainActivity.this), uiScale.controlsScale());
+                return v;
+            }
+        };
+        recordingMode.setAdapter(recordingModeAdapter);
+        CaptureGuardrails.RecordingMode initialMode = CaptureGuardrails.RecordingMode.parse(
+                prefs().getString(V2xService.KEY_RECORDING_MODE, null));
+        recordingMode.setSelection(initialMode.ordinal());
+        recordingMode.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
+            @Override
+            public void onItemSelected(AdapterView<?> parent, View view, int pos, long id) {
+                CaptureGuardrails.RecordingMode m = (CaptureGuardrails.RecordingMode) parent.getItemAtPosition(pos);
+                prefs().edit().putString(V2xService.KEY_RECORDING_MODE, m.name()).apply();
+                updateToggleLabel();
+            }
+
+            @Override
+            public void onNothingSelected(AdapterView<?> parent) { }
         });
 
         LinearLayout overlayRow = new LinearLayout(this);
@@ -161,7 +187,7 @@ public class MainActivity extends Activity {
 
         rootCol.addView(toggle);
         rootCol.addView(useUsb);
-        rootCol.addView(saveRecording);
+        rootCol.addView(recordingMode);
         rootCol.addView(overlayRow);
         rootCol.addView(rotateModes);
         rootCol.addView(mt7921Preset);
@@ -336,9 +362,19 @@ public class MainActivity extends Activity {
 
     private void updateToggleLabel() {
         if (toggle == null) return;
-        boolean save = saveRecording != null && saveRecording.isChecked();
-        if (V2xService.active) toggle.setText(V2xService.savingToDisk ? "Stop recording" : "Stop live");
-        else toggle.setText(save ? "Start recording" : "Start live (no save)");
+        CaptureGuardrails.RecordingMode sel = recordingMode != null
+                ? (CaptureGuardrails.RecordingMode) recordingMode.getSelectedItem()
+                : CaptureGuardrails.RecordingMode.DECODED_ONLY;
+        if (V2xService.active) {
+            toggle.setText(V2xService.activeMode == CaptureGuardrails.RecordingMode.RAW_IQ
+                    ? "Stop raw capture" : "Stop live");
+        } else if (sel == CaptureGuardrails.RecordingMode.RAW_IQ) {
+            toggle.setText("Start raw IQ capture");
+        } else if (sel == CaptureGuardrails.RecordingMode.OFF) {
+            toggle.setText("Start live (RAM only)");
+        } else {
+            toggle.setText("Start live (decoded log)");
+        }
     }
 
     private void applyUiScale() {
@@ -356,10 +392,10 @@ public class MainActivity extends Activity {
         }
         sizeBtn.setText("Display size " + UiScale.pct(uiScale.getOverall()));
         UiScale.applyTextPx(useUsb, 13, density, cScale);
-        if (saveRecording != null) UiScale.applyTextPx(saveRecording, 13, density, cScale);
         if (overlayEnabled != null) UiScale.applyTextPx(overlayEnabled, 13, density, cScale);
         UiScale.applyTextPx(rotateModes, 13, density, cScale);
         UiScale.applyTextPx(status, 13, density, cScale);
+        if (recordingModeAdapter != null) recordingModeAdapter.notifyDataSetChanged();
         if (presetAdapter != null) presetAdapter.notifyDataSetChanged();
         if (IntersectionOverlayService.running) {
             Intent i = new Intent(this, IntersectionOverlayService.class);
