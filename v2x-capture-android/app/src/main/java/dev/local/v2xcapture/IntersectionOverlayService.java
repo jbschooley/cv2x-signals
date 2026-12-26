@@ -13,10 +13,12 @@ import android.content.pm.ServiceInfo;
 import android.database.ContentObserver;
 import android.graphics.Color;
 import android.graphics.PixelFormat;
+import android.graphics.Rect;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.location.LocationListener;
 import android.location.LocationManager;
+import android.os.Build;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
@@ -75,7 +77,7 @@ public class IntersectionOverlayService extends Service {
     private static final String KEY_X = "pos_x";
     private static final String KEY_Y = "pos_y";
     private static final int DEFAULT_X_PX = 656; // clears Screenmate's 640x204 top-left HUD
-    private static final int DEFAULT_Y_PX = 8;
+    private static final int DEFAULT_Y_PX = 36;  // clears top status bar cleanly
 
     private static final class Ix {
         int id;
@@ -425,8 +427,8 @@ public class IntersectionOverlayService extends Service {
                 PixelFormat.TRANSLUCENT);
         wmParams.gravity = Gravity.TOP | Gravity.START;
         SharedPreferences sp = getSharedPreferences(PREFS, MODE_PRIVATE);
-        DisplayMetrics dm = getResources().getDisplayMetrics();
-        int defX = Math.min(DEFAULT_X_PX, Math.max(0, dm.widthPixels - Math.round(740 * UiScale.stableDensity(this))));
+        Rect bounds = displayBounds();
+        int defX = Math.min(DEFAULT_X_PX, Math.max(0, bounds.width() - Math.round(740 * UiScale.stableDensity(this))));
         wmParams.x = sp.getInt(KEY_X, Math.max(0, defX));
         wmParams.y = sp.getInt(KEY_Y, DEFAULT_Y_PX);
 
@@ -451,9 +453,9 @@ public class IntersectionOverlayService extends Service {
                         float dy = e.getRawY() - downRawY;
                         if (Math.hypot(dx, dy) > 4f) moved = true;
                         if (moved && attached) {
-                            DisplayMetrics m = getResources().getDisplayMetrics();
-                            int maxX = Math.max(0, m.widthPixels - v.getWidth());
-                            int maxY = Math.max(0, m.heightPixels - v.getHeight());
+                            Rect b = displayBounds();
+                            int maxX = Math.max(0, b.width() - v.getWidth());
+                            int maxY = Math.max(0, b.height() - v.getHeight());
                             wmParams.x = Math.max(0, Math.min(maxX, startX + Math.round(dx)));
                             wmParams.y = Math.max(0, Math.min(maxY, startY + Math.round(dy)));
                             try { wm.updateViewLayout(rootCard, wmParams); } catch (Exception ignored) { }
@@ -475,6 +477,19 @@ public class IntersectionOverlayService extends Service {
         });
 
         applyLayoutStyle();
+    }
+
+    /**
+     * Full physical display bounds, unaffected by freeform Activity window size.
+     * In Android 14 freeform mode, Service.getResources().getDisplayMetrics() can return
+     * the app's freeform window dimensions (e.g. 956x598) instead of the full screen (1920x1200).
+     */
+    private Rect displayBounds() {
+        if (wm != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            return wm.getMaximumWindowMetrics().getBounds();
+        }
+        DisplayMetrics dm = getResources().getDisplayMetrics();
+        return new Rect(0, 0, dm.widthPixels, dm.heightPixels);
     }
 
     private void applyLayoutStyle() {
@@ -635,12 +650,23 @@ public class IntersectionOverlayService extends Service {
         attachOverlay();
         if (!attached) return;
 
-        // Pick a real approach from ix (prefer WB if 6039, else first ingress lane's approach)
+        // Pick the approach of ix with the most distinct movement groups (e.g. L + S + R)
         DriveLogic.Lane seed = null;
+        int bestCount = -1;
+        Map<Integer, Map<Character, Integer>> byApproach = new LinkedHashMap<>();
+        Map<Integer, DriveLogic.Lane> approachSeed = new LinkedHashMap<>();
         for (DriveLogic.Lane l : ingressLanes) {
-            if (l.intersection == ix.id && !l.movements.isEmpty()) {
-                seed = l;
-                if (l.movements.containsKey('S')) break;
+            if (l.intersection != ix.id || l.movements.isEmpty()) continue;
+            Map<Character, Integer> agg = byApproach.computeIfAbsent(l.approach, k -> new LinkedHashMap<>());
+            for (Map.Entry<Character, Integer> e : l.movements.entrySet()) agg.putIfAbsent(e.getKey(), e.getValue());
+            approachSeed.putIfAbsent(l.approach, l);
+        }
+        for (Map.Entry<Integer, Map<Character, Integer>> e : byApproach.entrySet()) {
+            int distinctGroups = new java.util.HashSet<>(e.getValue().values()).size();
+            int score = distinctGroups * 10 + e.getValue().size();
+            if (score > bestCount) {
+                bestCount = score;
+                seed = approachSeed.get(e.getKey());
             }
         }
         DriveLogic.Match m = new DriveLogic.Match();
