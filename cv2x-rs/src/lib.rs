@@ -13,6 +13,7 @@
 #![cfg_attr(not(feature = "std"), no_std)]
 extern crate alloc;
 
+pub mod dsrc;
 pub mod itsq;
 pub mod l2;
 pub mod lte;

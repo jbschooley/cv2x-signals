@@ -60,7 +60,8 @@ pub extern "system" fn Java_dev_local_v2xcapture_RustDecoder_decode(
     messages_to_jstring(env, msgs)
 }
 
-/// One `cs16` IQ burst -> null when zero transport blocks decode, else a JSON array of `{"map":…}` / `{"spat":…}` objects.
+/// One `cs16` IQ burst -> null when zero messages decode, else a JSON array of `{"map":…}` / `{"spat":…}` objects.
+/// At 40 MS/s (centered at 5915 MHz), decodes both Ch 183 C-V2X (5905–5925 MHz) and Ch 180 802.11p DSRC (5895–5905 MHz).
 #[no_mangle]
 pub extern "system" fn Java_dev_local_v2xcapture_RustDecoder_decodeCs16(
     env: JNIEnv,
@@ -72,19 +73,25 @@ pub extern "system" fn Java_dev_local_v2xcapture_RustDecoder_decodeCs16(
 ) -> jstring {
     let Ok(bytes) = env.convert_byte_array(&cs16) else { return std::ptr::null_mut() };
     let msgs = catch_unwind(AssertUnwindSafe(|| {
-        if !cv2x::screener::passes_live_cp_prescreen(&bytes, sample_rate as u32) {
-            return None;
-        }
-        let attempts = DECODER.with(|d| d.borrow_mut().decode_all_cs16_attempts(&bytes, sample_rate as u32, uptime_us));
         let mut decoded_any = false;
         let mut out = Vec::new();
-        for attempt in attempts {
-            if let Some(tb) = resolve_tb(attempt) {
-                decoded_any = true;
-                let mut rlc = RLC.lock().ok()?;
-                if let Ok(mut decoded) = rlc.get_or_insert_with(Default::default).feed(&tb, uptime_us, year) {
-                    out.append(&mut decoded);
+        if cv2x::screener::passes_live_cp_prescreen(&bytes, sample_rate as u32) {
+            let attempts = DECODER.with(|d| d.borrow_mut().decode_all_cs16_attempts(&bytes, sample_rate as u32, uptime_us));
+            for attempt in attempts {
+                if let Some(tb) = resolve_tb(attempt) {
+                    decoded_any = true;
+                    let mut rlc = RLC.lock().ok()?;
+                    if let Ok(mut decoded) = rlc.get_or_insert_with(Default::default).feed(&tb, uptime_us, year) {
+                        out.append(&mut decoded);
+                    }
                 }
+            }
+        }
+        if sample_rate == 40_000_000 {
+            let dsrc_msgs = cv2x::dsrc::decode_ch180_cs16(&bytes, year);
+            if !dsrc_msgs.is_empty() {
+                decoded_any = true;
+                out.extend(dsrc_msgs);
             }
         }
         decoded_any.then_some(out)

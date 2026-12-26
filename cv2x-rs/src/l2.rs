@@ -127,51 +127,69 @@ pub fn unwrap_sdu(sdu: &[u8]) -> R<&[u8]> {
     if at(sdu, 0)? >> 5 != 3 {
         return stop("pdcp: not non-IP");
     }
-    let mut p = 5;
+    let p = 5;
     if at(sdu, p)? != 1 {
         return stop("not IEEE 1609");
     }
-    p += 1;
-    let nh = at(sdu, p)?;
+    unwrap_wsmp(&sdu[p + 1..])
+}
+
+/// WSMP (IEEE 1609.3) payload -> J2735 MessageFrame bytes (shared by C-V2X and 802.11p DSRC).
+pub fn unwrap_wsmp(wsmp: &[u8]) -> R<&[u8]> {
+    let mut p = 0usize;
+    let nh = at(wsmp, p)?;
     if nh & 7 != 3 {
         return stop("wsmp header");
     }
     p += 1;
     if nh & 8 != 0 {
         // WAVE extension fields (channel, data rate, tx power): count, then id + length + value each
-        let count = at(sdu, p)?;
+        let count = at(wsmp, p)?;
         p += 1;
         for _ in 0..count {
-            p += 2 + at(sdu, p + 1)? as usize;
+            p += 2 + at(wsmp, p + 1)? as usize;
         }
     }
-    if at(sdu, p)? != 0 {
+    if at(wsmp, p)? != 0 {
         return stop("wsmp TPID");
     }
     p += 1;
-    let f0 = at(sdu, p)?;
+    let f0 = at(wsmp, p)?;
     let n = if f0 < 0x80 { 1 } else if f0 < 0xc0 { 2 } else if f0 < 0xe0 { 3 } else { 4 };
     // PSID as transmitted (p-encoded): SPAT 80 02, MAP e0 00 00 17 on UDOT RSUs; WSA etc. stop here
     let mut psid = 0u32;
     for k in 0..n {
-        psid = (psid << 8) | at(sdu, p + k)? as u32;
+        psid = (psid << 8) | at(wsmp, p + k)? as u32;
     }
     if psid != 0x8002 && psid != 0xe000_0017 {
         return Err(Stop(format!("psid {psid:x}")));
     }
     p += n;
-    let l0 = at(sdu, p)?;
+    let l0 = at(wsmp, p)?;
     let ln = if l0 & 0x80 != 0 {
         p += 2;
-        ((l0 as usize & 0x3f) << 8) | at(sdu, p - 1)? as usize
+        ((l0 as usize & 0x3f) << 8) | at(wsmp, p - 1)? as usize
     } else {
         p += 1;
         l0 as usize
     };
-    if p + ln > sdu.len() {
+    if p + ln > wsmp.len() {
         return stop("wsmp length");
     }
-    dot2(&sdu[..p + ln], p, 0)
+    dot2(&wsmp[..p + ln], p, 0)
+}
+
+/// WSMP (IEEE 1609.3) payload -> J2735 SPAT/MapData messages (used by 802.11p DSRC).
+pub fn decode_wsmp(wsmp: &[u8], year: i32) -> R<Vec<Message>> {
+    let frame = unwrap_wsmp(wsmp)?;
+    let (id, mut b) = message_frame(frame)?;
+    let mut out = Vec::new();
+    match id {
+        19 => spat(&mut b, year, &mut out)?,
+        18 => map(&mut b, &mut out)?,
+        _ => {}
+    }
+    Ok(out)
 }
 
 /// Parse an RLC UM PDU with 5-bit SN into `(fi, sn, elements)`.
