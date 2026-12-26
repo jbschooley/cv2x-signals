@@ -108,6 +108,12 @@ def parse_disassembly(dis_text: str):
             op = (OP_ADD, parse_reg(args[0]), parse_reg(args[1]), parse_reg(args[2]))
         elif opname == "addi":
             op = (OP_ADDI, parse_reg(args[0]), parse_reg(args[1]), parse_imm(args[2]))
+        elif opname == "add45":
+            rt = parse_reg(args[0])
+            op = (OP_ADD, rt, rt, parse_reg(args[1]))
+        elif opname == "addi45":
+            rt = parse_reg(args[0])
+            op = (OP_ADDI, rt, rt, parse_imm(args[1]))
         elif opname == "sub":
             op = (OP_SUB, parse_reg(args[0]), parse_reg(args[1]), parse_reg(args[2]))
         elif opname == "mul":
@@ -201,10 +207,10 @@ def parse_disassembly(dis_text: str):
         elif opname == "beq":
             tgt = int(args[2].split()[0], 16)
             op = (OP_BEQ, parse_reg(args[0]), parse_reg(args[1]), tgt)
-        elif opname == "beqz":
+        elif opname in ("beqz", "beqz38"):
             tgt = int(args[1].split()[0], 16)
             op = (OP_BEQZ, parse_reg(args[0]), tgt)
-        elif opname == "bnez":
+        elif opname in ("bnez", "bnez38"):
             tgt = int(args[1].split()[0], 16)
             op = (OP_BNEZ, parse_reg(args[0]), tgt)
         elif opname == "bgez":
