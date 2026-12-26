@@ -675,7 +675,7 @@ public class IntersectionsActivity extends Activity {
 
         title.setText((inside ? "in intersection" : String.format(Locale.US, "%.0f m", m.toStopBarM)) + " · " + ixNear.name
                 + (offApproach ? " (nearby)" : ""));
-        status = (m.lane != null ? "Lane " + m.lane.id : "Lane unknown") + "  ·  " + status;
+        if (m.approach >= 0) status = "Approach " + m.approach + "  ·  " + status;
         updateMovementBar(ixId, m);
 
         // phases: one line each, current first, then in the order they turn green
@@ -782,7 +782,6 @@ public class IntersectionsActivity extends Activity {
         for (ApproachView.DrawLane dl : ix.drawLanes) dl.mine = false;
         for (DriveLogic.Lane l : ingressLanes) {
             if (l.intersection != ix.id || l.approach != m.approach) continue;
-            if (m.lane != null && l != m.lane) continue;
             for (ApproachView.DrawLane dl : ix.drawLanes) if (dl.points == l.points) dl.mine = true;
         }
     }

@@ -378,15 +378,15 @@ public class MainActivity extends Activity {
             }
         };
         mt7921Preset.setAdapter(presetAdapter);
-        String savedPreset = getPreferences(MODE_PRIVATE).getString("mt7921Preset2", Mt7921Link.Preset.GATE1_40M_CP32.name());
-        Mt7921Link.Preset initialPreset = Mt7921Link.Preset.GATE1_40M_CP32;
+        String savedPreset = getPreferences(MODE_PRIVATE).getString("mt7921Preset3", Mt7921Link.Preset.GATE1_40M.name());
+        Mt7921Link.Preset initialPreset = Mt7921Link.Preset.GATE1_40M;
         try { initialPreset = Mt7921Link.Preset.valueOf(savedPreset); } catch (IllegalArgumentException ignored) { }
         mt7921Preset.setSelection(initialPreset.ordinal());
         mt7921Preset.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
             @Override
             public void onItemSelected(AdapterView<?> parent, View view, int pos, long id) {
                 Mt7921Link.Preset p = (Mt7921Link.Preset) parent.getItemAtPosition(pos);
-                getPreferences(MODE_PRIVATE).edit().putString("mt7921Preset2", p.name()).apply();
+                getPreferences(MODE_PRIVATE).edit().putString("mt7921Preset3", p.name()).apply();
             }
 
             @Override

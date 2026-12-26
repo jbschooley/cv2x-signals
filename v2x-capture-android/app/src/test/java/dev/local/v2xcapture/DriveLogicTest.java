@@ -24,16 +24,17 @@ public class DriveLogicTest {
     }
 
     @Test
-    public void matchesApproachAheadAndLaneWhenAccurate() {
-        // 50 m before the stop bar, in the straight lane, heading north, 1 m accuracy
+    public void matchesApproachAheadAndAlwaysShowsAllApproachMovements() {
+        // 50 m before the stop bar, in the straight lane, heading north, even with 1 m GPS accuracy:
+        // all approach movements (L, S, R) should be shown instead of guessing a single lane.
         DriveLogic.Match m = DriveLogic.match(lanes(), LAT - 50 * M, LON, 0, 1.0, 3.66);
         assertNotNull(m);
         assertEquals(5, m.approach);
         assertEquals(50, m.toStopBarM, 0.5);
-        assertNotNull(m.lane);
-        assertEquals(10, m.lane.id);
+        assertNull(m.lane);
         assertEquals(Integer.valueOf(4), m.movements.get('S'));
-        assertNull(m.movements.get('L'));
+        assertEquals(Integer.valueOf(4), m.movements.get('R'));
+        assertEquals(Integer.valueOf(7), m.movements.get('L'));
     }
 
     @Test
@@ -42,6 +43,7 @@ public class DriveLogicTest {
         assertNotNull(m);
         assertNull(m.lane);
         assertEquals(Integer.valueOf(4), m.movements.get('S')); // all movements of the approach
+        assertEquals(Integer.valueOf(4), m.movements.get('R'));
         assertEquals(Integer.valueOf(7), m.movements.get('L'));
     }
 

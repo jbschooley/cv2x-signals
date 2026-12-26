@@ -52,15 +52,11 @@ final class DriveLogic {
         m.approach = best.approach;
         m.toStopBarM = bestAlong;
         m.crossTrackM = bestD;
-        boolean lanesApart = second == null || second.approach != best.approach || secondD - bestD > laneWidthM / 2;
-        if (accuracyM <= LANE_LEVEL_ACCURACY_M && bestD <= laneWidthM / 2 && lanesApart) m.lane = best;
-        if (m.lane != null) {
-            m.movements.putAll(best.movements);
-        } else {
-            for (Lane l : lanes) {
-                if (l.intersection == best.intersection && l.approach == best.approach) {
-                    for (Map.Entry<Character, Integer> e : l.movements.entrySet()) m.movements.putIfAbsent(e.getKey(), e.getValue());
-                }
+        // Always include all movements on the matched approach rather than guessing a single lane
+        // from GPS cross-track offset (which can hide the lane the driver is actually in).
+        for (Lane l : lanes) {
+            if (l.intersection == best.intersection && l.approach == best.approach) {
+                for (Map.Entry<Character, Integer> e : l.movements.entrySet()) m.movements.putIfAbsent(e.getKey(), e.getValue());
             }
         }
         return m;
