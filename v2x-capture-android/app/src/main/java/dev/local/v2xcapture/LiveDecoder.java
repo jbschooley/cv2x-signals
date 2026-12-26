@@ -25,8 +25,7 @@ final class LiveDecoder {
     interface Listener { void onMessage(JSONObject o); }
 
     private static ThreadPoolExecutor pool;
-    private static Object owner; // the drive view that started us: only it may stop us
-    private static Listener listener;
+    private static final Map<Object, Listener> listeners = new LinkedHashMap<>();
     private static File mapFile;
     private static final Map<Integer, JSONObject> maps = new LinkedHashMap<>();
     private static final LinkedHashSet<String> seenSpat = new LinkedHashSet<>();
@@ -34,28 +33,30 @@ final class LiveDecoder {
 
     private LiveDecoder() {}
 
-    /** Start decoding into l; MAPs are persisted to mapFile. */
+    /** Start or join live decoding for owner `who`; MAPs are persisted to mapFile. */
     static synchronized void start(Object who, File file, Listener l) {
-        stop(owner);
-        owner = who;
-        mapFile = file;
-        listener = l;
-        captures.set(0); decoded.set(0); dropped.set(0);
-        int threads = Math.max(2, Runtime.getRuntime().availableProcessors() / 2);
-        // drop the oldest waiting capture when behind: stale captures are worthless live
-        pool = new ThreadPoolExecutor(threads, threads, 1, TimeUnit.SECONDS, new ArrayBlockingQueue<>(threads * 2),
-                new ThreadPoolExecutor.DiscardOldestPolicy() {
-                    @Override public void rejectedExecution(Runnable r, ThreadPoolExecutor e) { dropped.incrementAndGet(); super.rejectedExecution(r, e); }
-                });
+        if (who == null || l == null) return;
+        if (file != null) mapFile = file;
+        boolean wasEmpty = listeners.isEmpty();
+        listeners.put(who, l);
+        if (wasEmpty || pool == null || pool.isShutdown()) {
+            captures.set(0); decoded.set(0); dropped.set(0);
+            int threads = Math.max(2, Runtime.getRuntime().availableProcessors() / 2);
+            // drop the oldest waiting capture when behind: stale captures are worthless live
+            pool = new ThreadPoolExecutor(threads, threads, 1, TimeUnit.SECONDS, new ArrayBlockingQueue<>(threads * 2),
+                    new ThreadPoolExecutor.DiscardOldestPolicy() {
+                        @Override public void rejectedExecution(Runnable r, ThreadPoolExecutor e) { dropped.incrementAndGet(); super.rejectedExecution(r, e); }
+                    });
+        }
     }
 
-    /** Stop, if who started us: an old drive view closing must not stop the one now showing. */
+    /** Unregister `who`; shuts down the decode pool once no listeners remain. */
     static synchronized void stop(Object who) {
-        if (who != owner) return;
-        owner = null;
-        if (pool != null) pool.shutdownNow();
-        pool = null;
-        listener = null;
+        if (who == null || listeners.remove(who) == null) return;
+        if (listeners.isEmpty()) {
+            if (pool != null) pool.shutdownNow();
+            pool = null;
+        }
     }
 
     /** MAPs saved by earlier live sessions (app format), possibly empty. */
@@ -104,8 +105,9 @@ final class LiveDecoder {
 
     private static void emitMessages(List<JSONObject> msgs) {
         for (JSONObject o : msgs) {
+            List<Listener> targets;
             synchronized (LiveDecoder.class) {
-                if (listener == null) return;
+                if (listeners.isEmpty()) return;
                 try {
                     if (o.has("spat")) {
                         JSONObject s = o.getJSONObject("spat");
@@ -118,8 +120,9 @@ final class LiveDecoder {
                 } catch (JSONException e) {
                     continue;
                 }
-                listener.onMessage(o);
+                targets = new java.util.ArrayList<>(listeners.values());
             }
+            for (Listener l : targets) l.onMessage(o);
         }
     }
 

@@ -36,6 +36,10 @@ final class ApproachView extends View {
     private StateLookup states = g -> 'U';
     private float stableDensity = 2.0f;
     private float uiScale = 1.0f;
+    private float cornerRadiusPx = 0f;
+    private int roundedBgColor = 0;
+    private final Paint bgPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Path clipPath = new Path();
 
     private final Paint lanePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint outline = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -61,6 +65,14 @@ final class ApproachView extends View {
         text.setTextSize(18f * stableDensity);
         me.setColor(Color.rgb(30, 110, 255));
         setBackgroundColor(Color.rgb(25, 25, 28));
+    }
+
+    /** Optional rounded translucent background for HUD overlay mode (0 disables rounding). */
+    void setRoundedBackground(int bgColor, float radiusPx) {
+        this.roundedBgColor = bgColor;
+        this.cornerRadiusPx = Math.max(0f, radiusPx);
+        setBackgroundColor(Color.TRANSPARENT);
+        invalidate();
     }
 
     /** Scale diagram zoom, strokes, labels, and ego marker independently of system display settings. */
@@ -100,8 +112,19 @@ final class ApproachView extends View {
     @Override
     protected void onDraw(Canvas c) {
         super.onDraw(c);
+        if (cornerRadiusPx > 0f) {
+            clipPath.reset();
+            clipPath.addRoundRect(0f, 0f, getWidth(), getHeight(), cornerRadiusPx, cornerRadiusPx, Path.Direction.CW);
+            c.save();
+            c.clipPath(clipPath);
+            if (Color.alpha(roundedBgColor) > 0) {
+                bgPaint.setColor(roundedBgColor);
+                c.drawRect(0f, 0f, getWidth(), getHeight(), bgPaint);
+            }
+        }
         if (lanes.isEmpty()) {
             c.drawText(message, getWidth() / 2f, getHeight() / 2f, text);
+            if (cornerRadiusPx > 0f) c.restore();
             return;
         }
         // zoom out until every stop bar fits: large Utah intersections, long or skewed legs, reach past 40 m
@@ -153,6 +176,7 @@ final class ApproachView extends View {
             a.close();
             c.drawPath(a, me);
         }
+        if (cornerRadiusPx > 0f) c.restore();
     }
 
     private void drawStopBarAndArrows(Canvas c, DrawLane l, float scale, float laneW) {

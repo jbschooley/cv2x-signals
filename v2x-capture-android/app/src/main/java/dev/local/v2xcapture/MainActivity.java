@@ -88,8 +88,8 @@ public class MainActivity extends Activity {
     private static final String USB_PERMISSION = "dev.local.v2xcapture.USB_PERMISSION";
     private LinearLayout rootCol;
     private TextView status;
-    private Button toggle, intersectionsBtn, sizeBtn;
-    private CheckBox useUsb, saveRecording, rotateModes;
+    private Button toggle, intersectionsBtn, sizeBtn, overlayPreviewBtn;
+    private CheckBox useUsb, saveRecording, rotateModes, overlayEnabled;
     private Spinner mt7921Preset;
     private ArrayAdapter<Mt7921Link.Preset> presetAdapter;
     private UsbManager usb;
@@ -100,7 +100,7 @@ public class MainActivity extends Activity {
     private volatile int mt7921WatchdogResets;
     private static final int MAX_WATCHDOG_RESETS = 5;
     private boolean ble; // BLE scanning this session (off when Bluetooth is off and USB is used)
-    private boolean pendingOpenDriveView;
+    private boolean pendingOpenDriveView, pendingEnableOverlay, pendingPreviewOverlay;
 
     private BluetoothAdapter adapter;
     private LocationManager locations;
@@ -392,6 +392,20 @@ public class MainActivity extends Activity {
             @Override
             public void onNothingSelected(AdapterView<?> parent) { }
         });
+        LinearLayout overlayRow = new LinearLayout(this);
+        overlayRow.setOrientation(LinearLayout.HORIZONTAL);
+        overlayRow.setGravity(android.view.Gravity.CENTER_VERTICAL);
+        overlayEnabled = new CheckBox(this);
+        overlayEnabled.setText("Auto-show HUD overlay (when approaching a signal)");
+        boolean savedOverlay = getPreferences(MODE_PRIVATE).getBoolean("overlayEnabled", false);
+        overlayEnabled.setChecked(savedOverlay && android.provider.Settings.canDrawOverlays(this));
+        overlayEnabled.setOnCheckedChangeListener((box, on) -> onOverlayToggle(on));
+        overlayPreviewBtn = new Button(this);
+        overlayPreviewBtn.setAllCaps(false);
+        overlayPreviewBtn.setOnClickListener(v -> toggleOverlayPreview());
+        overlayRow.addView(overlayEnabled, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1));
+        overlayRow.addView(overlayPreviewBtn, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+
         LinearLayout actionRow = new LinearLayout(this);
         actionRow.setOrientation(LinearLayout.HORIZONTAL);
         intersectionsBtn = new Button(this);
@@ -404,6 +418,7 @@ public class MainActivity extends Activity {
         rootCol.addView(toggle);
         rootCol.addView(useUsb);
         rootCol.addView(saveRecording);
+        rootCol.addView(overlayRow);
         rootCol.addView(rotateModes);
         rootCol.addView(mt7921Preset);
         rootCol.addView(actionRow);
@@ -411,12 +426,96 @@ public class MainActivity extends Activity {
                 LinearLayout.LayoutParams.MATCH_PARENT, 0, 1));
         setContentView(rootCol);
         updateToggleLabel();
+        updateOverlayPreviewLabel();
         applyUiScale();
         render();
+        if (overlayEnabled.isChecked()) {
+            startOverlayService(false);
+        }
         if (UsbManager.ACTION_USB_DEVICE_ATTACHED.equals(getIntent().getAction())
                 && useUsb.isChecked()
                 && checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED) {
             start();
+        }
+    }
+
+    private void onOverlayToggle(boolean on) {
+        if (!on) {
+            getPreferences(MODE_PRIVATE).edit().putBoolean("overlayEnabled", false).apply();
+            stopOverlayService();
+            updateOverlayPreviewLabel();
+            return;
+        }
+        if (!android.provider.Settings.canDrawOverlays(this)) {
+            pendingEnableOverlay = true;
+            overlayEnabled.setChecked(false);
+            requestOverlayPermission();
+            return;
+        }
+        getPreferences(MODE_PRIVATE).edit().putBoolean("overlayEnabled", true).apply();
+        if (!recording && (useUsb.isChecked() || (adapter != null && adapter.isEnabled()))) {
+            if (!start()) {
+                pendingEnableOverlay = true;
+                return;
+            }
+        }
+        startOverlayService(false);
+        updateOverlayPreviewLabel();
+    }
+
+    private void toggleOverlayPreview() {
+        if (!android.provider.Settings.canDrawOverlays(this)) {
+            pendingPreviewOverlay = true;
+            requestOverlayPermission();
+            return;
+        }
+        boolean wantPreview = !IntersectionOverlayService.previewActive;
+        if (wantPreview) {
+            if (!IntersectionOverlayService.running) {
+                startOverlayService(true);
+            } else {
+                Intent i = new Intent(this, IntersectionOverlayService.class);
+                i.setAction(IntersectionOverlayService.ACTION_SET_PREVIEW);
+                i.putExtra(IntersectionOverlayService.EXTRA_PREVIEW, true);
+                startService(i);
+            }
+        } else {
+            if (overlayEnabled != null && overlayEnabled.isChecked()) {
+                Intent i = new Intent(this, IntersectionOverlayService.class);
+                i.setAction(IntersectionOverlayService.ACTION_SET_PREVIEW);
+                i.putExtra(IntersectionOverlayService.EXTRA_PREVIEW, false);
+                startService(i);
+            } else {
+                stopOverlayService();
+            }
+        }
+        ui.postDelayed(this::updateOverlayPreviewLabel, 150);
+    }
+
+    private void requestOverlayPermission() {
+        setNote("Enable 'Display over other apps' for V2X Capture to use the HUD overlay");
+        Intent i = new Intent(android.provider.Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                android.net.Uri.parse("package:" + getPackageName()));
+        try { startActivity(i); } catch (Exception ignored) { }
+    }
+
+    private void startOverlayService(boolean preview) {
+        Intent i = new Intent(this, IntersectionOverlayService.class);
+        i.setAction(IntersectionOverlayService.ACTION_START);
+        i.putExtra(IntersectionOverlayService.EXTRA_PREVIEW, preview);
+        startForegroundService(i);
+    }
+
+    private void stopOverlayService() {
+        Intent i = new Intent(this, IntersectionOverlayService.class);
+        i.setAction(IntersectionOverlayService.ACTION_STOP);
+        try { startService(i); } catch (Exception ignored) { }
+        try { stopService(new Intent(this, IntersectionOverlayService.class)); } catch (Exception ignored) { }
+    }
+
+    private void updateOverlayPreviewLabel() {
+        if (overlayPreviewBtn != null) {
+            overlayPreviewBtn.setText(IntersectionOverlayService.previewActive ? "Hide preview" : "Preview HUD");
         }
     }
 
@@ -441,6 +540,15 @@ public class MainActivity extends Activity {
         super.onResume();
         uiScale.load(this);
         applyUiScale();
+        if (pendingEnableOverlay && android.provider.Settings.canDrawOverlays(this)) {
+            pendingEnableOverlay = false;
+            if (overlayEnabled != null) overlayEnabled.setChecked(true);
+        }
+        if (pendingPreviewOverlay && android.provider.Settings.canDrawOverlays(this)) {
+            pendingPreviewOverlay = false;
+            toggleOverlayPreview();
+        }
+        updateOverlayPreviewLabel();
     }
 
     @Override
@@ -456,7 +564,7 @@ public class MainActivity extends Activity {
         int pad = UiScale.ipx(10, density, cScale);
         rootCol.setPadding(pad, pad, pad, pad);
         int btnMinH = UiScale.ipx(40, density, cScale);
-        for (Button btn : new Button[]{toggle, intersectionsBtn, sizeBtn}) {
+        for (Button btn : new Button[]{toggle, intersectionsBtn, sizeBtn, overlayPreviewBtn}) {
             if (btn == null) continue;
             UiScale.applyTextPx(btn, 14, density, cScale);
             btn.setMinHeight(btnMinH);
@@ -465,9 +573,15 @@ public class MainActivity extends Activity {
         sizeBtn.setText("Display size " + UiScale.pct(uiScale.getOverall()));
         UiScale.applyTextPx(useUsb, 13, density, cScale);
         if (saveRecording != null) UiScale.applyTextPx(saveRecording, 13, density, cScale);
+        if (overlayEnabled != null) UiScale.applyTextPx(overlayEnabled, 13, density, cScale);
         UiScale.applyTextPx(rotateModes, 13, density, cScale);
         UiScale.applyTextPx(status, 13, density, cScale);
         if (presetAdapter != null) presetAdapter.notifyDataSetChanged();
+        if (IntersectionOverlayService.running) {
+            Intent i = new Intent(this, IntersectionOverlayService.class);
+            i.setAction(IntersectionOverlayService.ACTION_REFRESH_SCALE);
+            try { startService(i); } catch (Exception ignored) { }
+        }
     }
 
     // ── start / stop ─────────────────────────────────────────────────────
@@ -548,6 +662,7 @@ public class MainActivity extends Activity {
     public void onRequestPermissionsResult(int code, String[] perms, int[] results) {
         for (int r : results) if (r != PackageManager.PERMISSION_GRANTED) {
             pendingOpenDriveView = false;
+            pendingEnableOverlay = false;
             setNote("permissions denied");
             return;
         }
@@ -555,6 +670,11 @@ public class MainActivity extends Activity {
         if (started && pendingOpenDriveView) {
             pendingOpenDriveView = false;
             startActivity(new android.content.Intent(this, IntersectionsActivity.class));
+        }
+        if (started && pendingEnableOverlay && android.provider.Settings.canDrawOverlays(this)) {
+            pendingEnableOverlay = false;
+            startOverlayService(false);
+            updateOverlayPreviewLabel();
         }
     }
 
