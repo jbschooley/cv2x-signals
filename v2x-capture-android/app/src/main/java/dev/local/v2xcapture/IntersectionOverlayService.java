@@ -208,10 +208,12 @@ public class IntersectionOverlayService extends Service {
                 .setOngoing(true)
                 .build();
         boolean hasLoc = checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED;
-        if (hasLoc) {
-            startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION);
-        } else {
-            startForeground(NOTIF_ID, notif);
+        int fgType = ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
+                | (hasLoc ? ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION : 0);
+        try {
+            startForeground(NOTIF_ID, notif, fgType);
+        } catch (SecurityException e) {
+            startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE);
         }
     }
 
