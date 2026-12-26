@@ -22,6 +22,7 @@ final class Mt7921Link extends Thread implements ReceiverLink {
 
     enum Preset {
         GATE1_40M("MT7921: 40M Gate1 (Recommended)", 40_000_000, 1, 20, 0),
+        GATE3_40M("MT7921: 40M Gate3 cs8 (Half USB BW)", 40_000_000, 3, 20, 0),
         GATE1_40M_CP24("MT7921: 40M Gate1 + CP24 (Wi-Fi reject)", 40_000_000, 1, 20, 24),
         GATE2_CP28("MT7921: 20M Gate2 + CP28", 20_000_000, 2, 20, 28),
         GATE3_CP28("MT7921: 20M Gate3 cs8 + CP28 (Min BW)", 20_000_000, 3, 20, 28);

@@ -63,6 +63,9 @@ public class Mt7921Test {
         assertEquals(1, Mt7921Link.Preset.GATE1_40M.gateMode);
         assertEquals(20, Mt7921Link.Preset.GATE1_40M.threshQ4);
         assertEquals(0, Mt7921Link.Preset.GATE1_40M.cpThreshQ8);
+        assertEquals(40_000_000, Mt7921Link.Preset.GATE3_40M.rate);
+        assertEquals(3, Mt7921Link.Preset.GATE3_40M.gateMode);
+        assertEquals(0, Mt7921Link.Preset.GATE3_40M.cpThreshQ8);
         assertEquals(24, Mt7921Link.Preset.GATE1_40M_CP24.cpThreshQ8);
     }
 }

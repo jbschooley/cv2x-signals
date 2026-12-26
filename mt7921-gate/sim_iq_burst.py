@@ -59,6 +59,8 @@ OP_BGTZ = 39
 OP_BLEZ = 40
 OP_SUBRI = 41
 OP_LWI_BI = 42
+OP_LMW_BI = 43
+OP_SMW_BI = 44
 
 
 def parse_reg(tok: str) -> int:
@@ -186,6 +188,16 @@ def parse_disassembly(dis_text: str):
             assert off == 0
             inc = parse_imm(args[2])
             op = (OP_SWI_BI, rt, ra, inc)
+        elif opname in ("lmw.bi", "lmw.bim", "smw.bi", "smw.bim"):
+            rb = parse_reg(args[0])
+            ra, off = parse_mem_off(args[1])
+            assert off == 0
+            re_reg = parse_reg(args[2])
+            en4 = parse_imm(args[3].split("!")[0])
+            assert en4 == 0, f"Unsupported en4={en4} in {asm}"
+            is_load = opname.startswith("lmw")
+            upd = opname.endswith("m")
+            op = (OP_LMW_BI if is_load else OP_SMW_BI, rb, ra, re_reg, upd)
         elif opname == "beq":
             tgt = int(args[2].split()[0], 16)
             op = (OP_BEQ, parse_reg(args[0]), parse_reg(args[1]), tgt)
@@ -528,6 +540,20 @@ class Mt7921Sim:
                 base_a = regs[op[2]]
                 self.write_w(base_a, regs[op[1]])
                 regs[op[2]] = (base_a + op[3]) & 0xFFFFFFFF
+            elif code == OP_LMW_BI:
+                base_a = regs[op[2]]
+                for r in range(op[1], op[3] + 1):
+                    regs[r] = self.read_w(base_a)
+                    base_a = (base_a + 4) & 0xFFFFFFFF
+                if op[4]:
+                    regs[op[2]] = base_a
+            elif code == OP_SMW_BI:
+                base_a = regs[op[2]]
+                for r in range(op[1], op[3] + 1):
+                    self.write_w(base_a, regs[r])
+                    base_a = (base_a + 4) & 0xFFFFFFFF
+                if op[4]:
+                    regs[op[2]] = base_a
             elif code == OP_BEQ:
                 if regs[op[1]] == regs[op[2]]:
                     idx = op[3]
@@ -852,6 +878,36 @@ def main():
               f"bytes/burst={bytes_per_burst} shifts={[b['cs8_shift'] for b in full_b4[:5]]} "
               f"scores={[b['cp_score_q8'] for b in full_b4[:5]]} SPAT:6436={spat4} "
               f"usb_rate={len(sim4.usb_frames)/1.35/1e6:.2f} MB/s")
+
+        # Test 4b: Mode 3 40 MS/s cs8 (energy only, 30 chunks -> 15 packets = 123.6 KB, 61440 samples)
+        sim4b = Mt7921Sim(elf_base, table, syms, sram1, dma_pkt_us=250.0)
+        nonce4b = 0x48151623
+        sim4b.mbox_write(4, nonce4b)
+        sim4b.mbox_write(112, 3)
+        sim4b.mbox_write(116, 20)
+        sim4b.mbox_write(120, 0)
+        sim4b.mbox_write(124, 0)     # default 30 chunks for 40M dense cs8 -> 15 packets
+        sim4b.mbox_write(128, 0)     # rate_packed = 0 (40 MS/s dense)
+        sim4b.mbox_write(132, 0)
+        sim4b.mbox_write(160, 1024)
+        sim4b.mbox_write(164, 0)
+        sim4b.run(stop_at_stream_end=True)
+        assert sim4b.mbox_read(28) == 3, f"expected state=3 got {sim4b.mbox_read(28)}"
+        assert sim4b.mbox_read(40) == sim4b.mbox_read(44)
+        b4b, hb4b, cp4b, _ = parse_usb_frames(bytes(sim4b.usb_frames), nonce4b)
+        full_b4b = [b for b in b4b if (b["flags"] & 3) == 2 and b["packets"] == 15 and len(b["payloads"]) == 15]
+        assert len(hb4b) >= 1 and not cp4b
+        assert len(full_b4b) >= 2, f"expected >=2 Mode 3 40M bursts, got {len(full_b4b)}"
+        assert all(b["cs8_shift"] <= 6 for b in full_b4b)
+        bytes_per_burst_40 = 48 + full_b4b[0]["packets"] * 8240
+        assert bytes_per_burst_40 <= 124 * 1024, f"Mode 3 40M burst too large: {bytes_per_burst_40}"
+        out4b_csv, out4b_log = run_drive_compact_replay(full_b4b, t / "sim4b.cs16", 40_000_000, 64_000, mode_packed_flags=False)
+        spat4b = sum(1 for ln in out4b_csv.splitlines() if "SPAT:6436" in ln)
+        assert spat4b >= 1, f"expected decoded SPAT:6436 in Mode 3 40M:\n{out4b_csv}\n{out4b_log}"
+        print(f"PASS Test 4b (Mode 3 40 MS/s cs8): state=3 bursts={len(full_b4b)} "
+              f"last_drain_us={sim4b.mbox_read(152)} bytes/burst={bytes_per_burst_40} "
+              f"shifts={[b['cs8_shift'] for b in full_b4b[:5]]} SPAT:6436={spat4b} "
+              f"usb_rate={len(sim4b.usb_frames)/1.35/1e6:.2f} MB/s")
 
         # Test 5: Stage 2 CP rejection on synthetic 20 MHz 802.11a/n Wi-Fi OFDM bursts at 20 MS/s (CP=40)
         wifi_rng = np.random.default_rng(12345)
