@@ -141,6 +141,7 @@ public class V2xService extends Service {
     private final Object decodedLogLock = new Object();
     private PrintWriter decodedLog, gpsLog;
     private long decodedSpatCount, decodedMapCount, decodedCv2xCount, decodedDsrcCount, lastGpsLogMs;
+    private OpenTrafficMapUploader otmUploader;
     private volatile Location lastFix;
     private File sessionDir;
     private String note = "idle";
@@ -361,10 +362,27 @@ public class V2xService extends Service {
         return null;
     }
 
+    static void setUploadMode(OpenTrafficMapUploader.UploadMode mode) {
+        V2xService svc = instance;
+        if (svc != null) svc.applyUploadMode(mode);
+    }
+
+    private void applyUploadMode(OpenTrafficMapUploader.UploadMode mode) {
+        if (otmUploader == null) {
+            otmUploader = new OpenTrafficMapUploader(this, new File(getFilesDir(), "maps_cache.json"));
+        }
+        otmUploader.setMode(mode, active);
+        if (active && mode != OpenTrafficMapUploader.UploadMode.OFF) {
+            LiveDecoder.start(this, new File(getFilesDir(), "maps_cache.json"), this::onDecodedMessage);
+        }
+        notifyUi();
+    }
+
     @Override
     public void onCreate() {
         super.onCreate();
         instance = this;
+        otmUploader = new OpenTrafficMapUploader(this, new File(getFilesDir(), "maps_cache.json"));
         BluetoothManager bm = getSystemService(BluetoothManager.class);
         adapter = bm == null ? null : bm.getAdapter();
         locations = getSystemService(LocationManager.class);
@@ -455,6 +473,10 @@ public class V2xService extends Service {
         String savedPreset = sp.getString(KEY_MT7921_PRESET, Mt7921Link.Preset.GATE1_40M.name());
         preset = Mt7921Link.Preset.GATE1_40M;
         try { preset = Mt7921Link.Preset.valueOf(savedPreset); } catch (IllegalArgumentException ignored) { }
+        if (otmUploader != null) {
+            otmUploader.setMode(OpenTrafficMapUploader.UploadMode.parse(
+                    sp.getString(OpenTrafficMapUploader.KEY_UPLOAD_MODE, null)), false);
+        }
     }
 
     private void openSessionLogs() {
@@ -510,6 +532,7 @@ public class V2xService extends Service {
                 return;
             }
             String radio = o.optString("radio", "CV2X");
+            if (otmUploader != null) otmUploader.onDecodedMessage(o);
             Location fix = lastFix;
             synchronized (decodedLogLock) {
                 if ("SPAT".equals(type)) decodedSpatCount++;
@@ -546,6 +569,12 @@ public class V2xService extends Service {
         } else {
             sessionDir = null;
             synchronized (decodedLogLock) { closeSessionLogsLocked(); }
+            if (otmUploader != null && otmUploader.getMode() != OpenTrafficMapUploader.UploadMode.OFF) {
+                LiveDecoder.start(this, new File(getFilesDir(), "maps_cache.json"), this::onDecodedMessage);
+            }
+        }
+        if (otmUploader != null && otmUploader.getMode() != OpenTrafficMapUploader.UploadMode.OFF) {
+            otmUploader.start();
         }
         receivers.clear();
         mt7921ForceUsbReset = false;
@@ -582,6 +611,7 @@ public class V2xService extends Service {
         ui.removeCallbacks(tick);
         ui.removeCallbacks(usbRetry);
         LiveDecoder.stop(this);
+        if (otmUploader != null) otmUploader.stop();
         if (locations != null) {
             try { locations.removeUpdates(gpsListener); } catch (SecurityException ignored) { }
         }
@@ -856,9 +886,11 @@ public class V2xService extends Service {
         Location fix = lastFix;
         long nowMs = SystemClock.elapsedRealtime();
         StringBuilder sb = new StringBuilder();
-        sb.append(String.format(Locale.US, "%s%nlogging  %s%ndecoded  SPaT=%d  MAP=%d  (CV2X=%d  DSRC=%d)%ngps  %s%n",
+        String otmSummary = otmUploader == null ? "off" : otmUploader.statusSummary();
+        sb.append(String.format(Locale.US, "%s%nlogging  %s%notm      %s%ndecoded  SPaT=%d  MAP=%d  (CV2X=%d  DSRC=%d)%ngps  %s%n",
                 note,
                 active ? guardrails.statusSummary(nowMs) : "idle",
+                otmSummary,
                 decodedSpatCount, decodedMapCount, decodedCv2xCount, decodedDsrcCount,
                 fix == null ? "no fix" : String.format(Locale.US, "%.5f, %.5f ±%.0fm", fix.getLatitude(), fix.getLongitude(), fix.getAccuracy())));
         synchronized (receivers) {

@@ -179,17 +179,15 @@ pub fn unwrap_wsmp(wsmp: &[u8]) -> R<&[u8]> {
     dot2(&wsmp[..p + ln], p, 0)
 }
 
+/// WSMP (IEEE 1609.3) payload -> J2735 SPAT/MapData messages paired with their raw J2735 UPER body bytes.
+pub fn decode_wsmp_with_uper(wsmp: &[u8], year: i32) -> R<Vec<(Message, Vec<u8>)>> {
+    let frame = unwrap_wsmp(wsmp)?;
+    decode_message_frame_with_uper(frame, year)
+}
+
 /// WSMP (IEEE 1609.3) payload -> J2735 SPAT/MapData messages (used by 802.11p DSRC).
 pub fn decode_wsmp(wsmp: &[u8], year: i32) -> R<Vec<Message>> {
-    let frame = unwrap_wsmp(wsmp)?;
-    let (id, mut b) = message_frame(frame)?;
-    let mut out = Vec::new();
-    match id {
-        19 => spat(&mut b, year, &mut out)?,
-        18 => map(&mut b, &mut out)?,
-        _ => {}
-    }
-    Ok(out)
+    Ok(decode_wsmp_with_uper(wsmp, year)?.into_iter().map(|(m, _)| m).collect())
 }
 
 /// Parse an RLC UM PDU with 5-bit SN into `(fi, sn, elements)`.
@@ -271,8 +269,8 @@ fn dot2(b: &[u8], p: usize, depth: u8) -> R<&[u8]> {
     }
 }
 
-/// (messageId, value bit range) of a J2735 MessageFrame.
-fn message_frame(f: &[u8]) -> R<(u32, Bits<'_>)> {
+/// (messageId, byte slice of open-type UPER value) of a J2735 MessageFrame.
+pub fn message_frame_slice(f: &[u8]) -> R<(u32, &[u8])> {
     let mut b = Bits { d: f, pos: 0, end: 8 * f.len() };
     if b.flag()? {
         return stop("MessageFrame extension");
@@ -280,23 +278,34 @@ fn message_frame(f: &[u8]) -> R<(u32, Bits<'_>)> {
     let id = b.bits(15)? as u32;
     let ln = b.length()?;
     let start = b.pos;
-    if start + 8 * ln > b.end {
+    if start % 8 != 0 || start + 8 * ln > b.end {
         return stop("open type past end");
     }
-    Ok((id, Bits { d: f, pos: start, end: start + 8 * ln }))
+    let byte_start = start / 8;
+    Ok((id, &f[byte_start..byte_start + ln]))
 }
 
-/// One complete RLC SDU -> J2735 SPAT/MapData messages (empty for other J2735 message types).
-pub fn decode_sdu(sdu: &[u8], year: i32) -> R<Vec<Message>> {
-    let frame = unwrap_sdu(sdu)?;
-    let (id, mut b) = message_frame(frame)?;
+fn decode_message_frame_with_uper(frame: &[u8], year: i32) -> R<Vec<(Message, Vec<u8>)>> {
+    let (id, body) = message_frame_slice(frame)?;
+    let mut b = Bits { d: body, pos: 0, end: 8 * body.len() };
     let mut out = Vec::new();
     match id {
         19 => spat(&mut b, year, &mut out)?,
         18 => map(&mut b, &mut out)?,
         _ => {}
     }
-    Ok(out)
+    Ok(out.into_iter().map(|m| (m, body.to_vec())).collect())
+}
+
+/// One complete RLC SDU -> J2735 SPAT/MapData messages paired with their raw J2735 UPER body bytes.
+pub fn decode_sdu_with_uper(sdu: &[u8], year: i32) -> R<Vec<(Message, Vec<u8>)>> {
+    let frame = unwrap_sdu(sdu)?;
+    decode_message_frame_with_uper(frame, year)
+}
+
+/// One complete RLC SDU -> J2735 SPAT/MapData messages (empty for other J2735 message types).
+pub fn decode_sdu(sdu: &[u8], year: i32) -> R<Vec<Message>> {
+    Ok(decode_sdu_with_uper(sdu, year)?.into_iter().map(|(m, _)| m).collect())
 }
 
 /// One transport block -> messages (empty for other J2735 messages). `year`: the year moy counts from.
@@ -465,6 +474,12 @@ impl RlcReassembler {
     /// Feed a decoded transport block at capture clock `t_us` (microseconds), decoding any complete
     /// SDUs immediately and buffering/reassembling split RLC UM segments per `(src, dst, lcid)`.
     pub fn feed(&mut self, tb: &[u8], t_us: i64, year: i32) -> R<Vec<Message>> {
+        Ok(self.feed_with_uper(tb, t_us, year)?.into_iter().map(|(m, _)| m).collect())
+    }
+
+    /// Like [`Self::feed`], also returning the verbatim J2735 `SPAT`/`MapData` UPER body bytes
+    /// (stripped of the outer US `MessageFrame` wrapper, ready to wrap into ETSI SPATEM/MAPEM).
+    pub fn feed_with_uper(&mut self, tb: &[u8], t_us: i64, year: i32) -> R<Vec<(Message, Vec<u8>)>> {
         let (src, dst, sdus) = mac_sdus(tb)?;
         let mut out = Vec::new();
         let mut any_ok = false;
@@ -488,7 +503,7 @@ impl RlcReassembler {
                 let starts = k > 0 || fi & 2 == 0;
                 let ends = k < last || fi & 1 == 0;
                 if starts && ends {
-                    match decode_sdu(elem, year) {
+                    match decode_sdu_with_uper(elem, year) {
                         Ok(mut ms) => {
                             any_ok = true;
                             out.append(&mut ms);
@@ -517,7 +532,7 @@ impl RlcReassembler {
                     match Self::insert_and_assemble(stream, sn, role, elem.to_vec(), t_us) {
                         ChainStatus::Completed(assembled) => {
                             self.reassembled += 1;
-                            match decode_sdu(&assembled, year) {
+                            match decode_sdu_with_uper(&assembled, year) {
                                 Ok(mut ms) => {
                                     any_ok = true;
                                     out.append(&mut ms);

@@ -758,15 +758,21 @@ pub fn decode_mpdu_ch180_cs16(cs16: &[u8]) -> Option<Vec<u8>> {
 }
 
 /// Decode any Channel 180 (5900 MHz) 802.11p DSRC SPaT/MAP messages inside a `40 MS/s` `cs16`
-/// burst centered at 5915 MHz. Returns an empty `Vec` for non-DSRC bursts or non-SPaT/MAP frames.
-pub fn decode_ch180_cs16(cs16: &[u8], year: i32) -> Vec<Message> {
+/// burst centered at 5915 MHz, returning each message paired with its raw J2735 UPER body bytes.
+pub fn decode_ch180_cs16_with_uper(cs16: &[u8], year: i32) -> Vec<(Message, Vec<u8>)> {
     let Some(mpdu) = decode_mpdu_ch180_cs16(cs16) else {
         return Vec::new();
     };
     let Some(wsmp) = extract_wsmp_from_mpdu(&mpdu) else {
         return Vec::new();
     };
-    l2::decode_wsmp(wsmp, year).unwrap_or_default()
+    l2::decode_wsmp_with_uper(wsmp, year).unwrap_or_default()
+}
+
+/// Decode any Channel 180 (5900 MHz) 802.11p DSRC SPaT/MAP messages inside a `40 MS/s` `cs16`
+/// burst centered at 5915 MHz. Returns an empty `Vec` for non-DSRC bursts or non-SPaT/MAP frames.
+pub fn decode_ch180_cs16(cs16: &[u8], year: i32) -> Vec<Message> {
+    decode_ch180_cs16_with_uper(cs16, year).into_iter().map(|(m, _)| m).collect()
 }
 
 #[cfg(test)]

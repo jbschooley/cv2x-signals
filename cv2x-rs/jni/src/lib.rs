@@ -29,14 +29,28 @@ fn resolve_tb(attempt: Result<Vec<u8>, cv2x::phy::SoftCopy>) -> Option<Vec<u8>> 
     }
 }
 
-fn messages_to_jstring(env: JNIEnv, msgs: Option<Vec<(cv2x::Message, &'static str)>>) -> jstring {
+fn hex_lower(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn messages_to_jstring(env: JNIEnv, msgs: Option<Vec<(cv2x::Message, Vec<u8>, &'static str)>>) -> jstring {
     let Some(msgs) = msgs else { return std::ptr::null_mut() };
     let items: Vec<String> = msgs
         .iter()
-        .map(|(m, radio)| {
+        .map(|(m, uper, radio)| {
             let s = m.to_json();
             if let Some(body) = s.strip_suffix('}') {
-                format!("{body},\"radio\":\"{radio}\"}}")
+                if uper.is_empty() {
+                    format!("{body},\"radio\":\"{radio}\"}}")
+                } else {
+                    format!("{body},\"radio\":\"{radio}\",\"uper\":\"{}\"}}", hex_lower(uper))
+                }
             } else {
                 s
             }
@@ -64,8 +78,8 @@ pub extern "system" fn Java_dev_local_v2xcapture_RustDecoder_decode(
     let msgs = catch_unwind(AssertUnwindSafe(|| {
         let attempt = DECODER.with(|d| d.borrow_mut().decode_tb_attempt(&bytes, sample_rate as u32, foff_hz, uptime_us, gapfree != 0))?;
         let tb = resolve_tb(attempt)?;
-        let decoded = RLC.lock().ok()?.get_or_insert_with(Default::default).feed(&tb, uptime_us, year);
-        let tagged = decoded.unwrap_or_default().into_iter().map(|m| (m, "CV2X")).collect();
+        let decoded = RLC.lock().ok()?.get_or_insert_with(Default::default).feed_with_uper(&tb, uptime_us, year);
+        let tagged = decoded.unwrap_or_default().into_iter().map(|(m, u)| (m, u, "CV2X")).collect();
         Some(tagged)
     }))
     .unwrap_or(None);
@@ -86,24 +100,24 @@ pub extern "system" fn Java_dev_local_v2xcapture_RustDecoder_decodeCs16(
     let Ok(bytes) = env.convert_byte_array(&cs16) else { return std::ptr::null_mut() };
     let msgs = catch_unwind(AssertUnwindSafe(|| {
         let mut decoded_any = false;
-        let mut out: Vec<(cv2x::Message, &'static str)> = Vec::new();
+        let mut out: Vec<(cv2x::Message, Vec<u8>, &'static str)> = Vec::new();
         if cv2x::screener::passes_live_cp_prescreen(&bytes, sample_rate as u32) {
             let attempts = DECODER.with(|d| d.borrow_mut().decode_all_cs16_attempts(&bytes, sample_rate as u32, uptime_us));
             for attempt in attempts {
                 if let Some(tb) = resolve_tb(attempt) {
                     decoded_any = true;
                     let mut rlc = RLC.lock().ok()?;
-                    if let Ok(decoded) = rlc.get_or_insert_with(Default::default).feed(&tb, uptime_us, year) {
-                        out.extend(decoded.into_iter().map(|m| (m, "CV2X")));
+                    if let Ok(decoded) = rlc.get_or_insert_with(Default::default).feed_with_uper(&tb, uptime_us, year) {
+                        out.extend(decoded.into_iter().map(|(m, u)| (m, u, "CV2X")));
                     }
                 }
             }
         }
         if sample_rate == 40_000_000 {
-            let dsrc_msgs = cv2x::dsrc::decode_ch180_cs16(&bytes, year);
+            let dsrc_msgs = cv2x::dsrc::decode_ch180_cs16_with_uper(&bytes, year);
             if !dsrc_msgs.is_empty() {
                 decoded_any = true;
-                out.extend(dsrc_msgs.into_iter().map(|m| (m, "DSRC")));
+                out.extend(dsrc_msgs.into_iter().map(|(m, u)| (m, u, "DSRC")));
             }
         }
         decoded_any.then_some(out)

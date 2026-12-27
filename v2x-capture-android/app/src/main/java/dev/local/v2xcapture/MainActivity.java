@@ -44,8 +44,9 @@ public class MainActivity extends Activity {
     private TextView status;
     private Button toggle, intersectionsBtn, sizeBtn, overlayPreviewBtn;
     private CheckBox useUsb, rotateModes, overlayEnabled;
-    private Spinner recordingMode, mt7921Preset;
+    private Spinner recordingMode, otmUploadMode, mt7921Preset;
     private ArrayAdapter<CaptureGuardrails.RecordingMode> recordingModeAdapter;
+    private ArrayAdapter<OpenTrafficMapUploader.UploadMode> otmUploadModeAdapter;
     private ArrayAdapter<Mt7921Link.Preset> presetAdapter;
     private BluetoothAdapter adapter;
     private String localNote = "";
@@ -122,6 +123,39 @@ public class MainActivity extends Activity {
             public void onNothingSelected(AdapterView<?> parent) { }
         });
 
+        otmUploadMode = new Spinner(this);
+        otmUploadModeAdapter = new ArrayAdapter<OpenTrafficMapUploader.UploadMode>(
+                this, android.R.layout.simple_spinner_dropdown_item, OpenTrafficMapUploader.UploadMode.values()) {
+            @Override
+            public View getView(int pos, View convert, android.view.ViewGroup parent) {
+                View v = super.getView(pos, convert, parent);
+                if (v instanceof TextView) UiScale.applyTextPx((TextView) v, 14, UiScale.stableDensity(MainActivity.this), uiScale.controlsScale());
+                return v;
+            }
+
+            @Override
+            public View getDropDownView(int pos, View convert, android.view.ViewGroup parent) {
+                View v = super.getDropDownView(pos, convert, parent);
+                if (v instanceof TextView) UiScale.applyTextPx((TextView) v, 14, UiScale.stableDensity(MainActivity.this), uiScale.controlsScale());
+                return v;
+            }
+        };
+        otmUploadMode.setAdapter(otmUploadModeAdapter);
+        OpenTrafficMapUploader.UploadMode initialOtm = OpenTrafficMapUploader.UploadMode.parse(
+                prefs().getString(OpenTrafficMapUploader.KEY_UPLOAD_MODE, null));
+        otmUploadMode.setSelection(initialOtm.ordinal());
+        otmUploadMode.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
+            @Override
+            public void onItemSelected(AdapterView<?> parent, View view, int pos, long id) {
+                OpenTrafficMapUploader.UploadMode m = (OpenTrafficMapUploader.UploadMode) parent.getItemAtPosition(pos);
+                prefs().edit().putString(OpenTrafficMapUploader.KEY_UPLOAD_MODE, m.name()).apply();
+                V2xService.setUploadMode(m);
+            }
+
+            @Override
+            public void onNothingSelected(AdapterView<?> parent) { }
+        });
+
         LinearLayout overlayRow = new LinearLayout(this);
         overlayRow.setOrientation(LinearLayout.HORIZONTAL);
         overlayRow.setGravity(Gravity.CENTER_VERTICAL);
@@ -188,6 +222,7 @@ public class MainActivity extends Activity {
         rootCol.addView(toggle);
         rootCol.addView(useUsb);
         rootCol.addView(recordingMode);
+        rootCol.addView(otmUploadMode);
         rootCol.addView(overlayRow);
         rootCol.addView(rotateModes);
         rootCol.addView(mt7921Preset);
@@ -404,6 +439,7 @@ public class MainActivity extends Activity {
         UiScale.applyTextPx(rotateModes, 13, density, cScale);
         UiScale.applyTextPx(status, 13, density, cScale);
         if (recordingModeAdapter != null) recordingModeAdapter.notifyDataSetChanged();
+        if (otmUploadModeAdapter != null) otmUploadModeAdapter.notifyDataSetChanged();
         if (presetAdapter != null) presetAdapter.notifyDataSetChanged();
         if (IntersectionOverlayService.running) {
             Intent i = new Intent(this, IntersectionOverlayService.class);
