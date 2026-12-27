@@ -24,6 +24,7 @@ import android.os.IBinder;
 import android.os.Looper;
 import android.os.SystemClock;
 import android.provider.Settings;
+import android.util.Log;
 import android.text.SpannableStringBuilder;
 import android.text.Spanned;
 import android.text.TextUtils;
@@ -119,6 +120,8 @@ public class IntersectionOverlayService extends Service {
     private boolean fixMoving;
     private double shownBearing = Double.NaN;
     private long previewStartMs;
+    private long lastGpsWatchMs;
+    private boolean gpsRegistered;
 
     private final ContentObserver themeObserver = new ContentObserver(ui) {
         @Override
@@ -173,6 +176,8 @@ public class IntersectionOverlayService extends Service {
                 previewActive = intent.getBooleanExtra(EXTRA_PREVIEW, false);
                 if (previewActive) previewStartMs = SystemClock.elapsedRealtime();
             }
+            startForegroundNotif();
+            startGps();
             refreshTheme();
             render();
         }
@@ -188,6 +193,7 @@ public class IntersectionOverlayService extends Service {
         if (locations != null) {
             try { locations.removeUpdates(gps); } catch (SecurityException ignored) { }
         }
+        gpsRegistered = false;
         try { getContentResolver().unregisterContentObserver(themeObserver); } catch (Exception ignored) { }
         detachOverlay();
         super.onDestroy();
@@ -328,8 +334,17 @@ public class IntersectionOverlayService extends Service {
             return;
         }
         try {
+            if (gpsRegistered) locations.removeUpdates(gps);
             locations.requestLocationUpdates(LocationManager.GPS_PROVIDER, 500, 0, gps, Looper.getMainLooper());
-        } catch (SecurityException ignored) { }
+            gpsRegistered = true;
+            lastGpsWatchMs = SystemClock.elapsedRealtime();
+            if (Double.isNaN(posLat)) {
+                android.location.Location last = locations.getLastKnownLocation(LocationManager.GPS_PROVIDER);
+                if (last != null) gps.onLocationChanged(last);
+            }
+        } catch (SecurityException e) {
+            Log.w("IntersectionOverlay", "GPS request failed: " + e.getMessage());
+        }
     }
 
     private final LocationListener gps = loc -> {
@@ -554,12 +569,28 @@ public class IntersectionOverlayService extends Service {
     }
 
     private void attachOverlay() {
-        if (attached || wm == null || rootCard == null) return;
+        if (wm == null || rootCard == null) return;
         if (!Settings.canDrawOverlays(this)) return;
+        if (attached && rootCard.isAttachedToWindow()) return;
+        if (attached) {
+            // Window was torn down externally (e.g., display sleep/reset); clean up before re-adding
+            try { wm.removeViewImmediate(rootCard); } catch (Exception ignored) { }
+            attached = false;
+        }
+        Rect b = displayBounds();
+        if (b.width() > 0 && b.height() > 0) {
+            int estW = rootCard.getWidth() > 0 ? rootCard.getWidth() : Math.min(b.width(), Math.round(740 * UiScale.stableDensity(this)));
+            int estH = rootCard.getHeight() > 0 ? rootCard.getHeight() : Math.min(b.height(), Math.round(160 * UiScale.stableDensity(this)));
+            wmParams.x = Math.max(0, Math.min(Math.max(0, b.width() - estW), wmParams.x));
+            wmParams.y = Math.max(0, Math.min(Math.max(0, b.height() - estH), wmParams.y));
+        }
         try {
             wm.addView(rootCard, wmParams);
             attached = true;
-        } catch (Exception ignored) { }
+        } catch (Exception e) {
+            Log.w("IntersectionOverlay", "addView failed: " + e.getMessage());
+            attached = false;
+        }
     }
 
     private void detachOverlay() {
@@ -575,6 +606,11 @@ public class IntersectionOverlayService extends Service {
     private final Runnable tick = new Runnable() {
         @Override
         public void run() {
+            long now = SystemClock.elapsedRealtime();
+            // Self-heal GPS listener if silent for >30s (e.g., after car sleep/wake or background promo)
+            if (now - lastGpsWatchMs > 30_000 && (fixMs == 0 || now - fixMs > 30_000)) {
+                startGps();
+            }
             if (!previewActive) predictPosition();
             render();
             ui.postDelayed(this, TICK_MS);

@@ -299,6 +299,14 @@ public class MainActivity extends Activity {
                 return;
             }
         }
+        // Background location ("Allow all the time") is required on Android 14+ so GPS and the
+        // auto-show HUD keep working after car restarts/reboots without reopening MainActivity.
+        if (checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
+                && checkSelfPermission(Manifest.permission.ACCESS_BACKGROUND_LOCATION) != PackageManager.PERMISSION_GRANTED) {
+            localNote = "Set Location to 'Allow all the time' so the HUD auto-shows after car restarts";
+            render();
+            requestPermissions(new String[]{Manifest.permission.ACCESS_BACKGROUND_LOCATION}, 2);
+        }
         startOverlayService(false);
         updateOverlayPreviewLabel();
     }
@@ -317,14 +325,14 @@ public class MainActivity extends Activity {
                 Intent i = new Intent(this, IntersectionOverlayService.class);
                 i.setAction(IntersectionOverlayService.ACTION_SET_PREVIEW);
                 i.putExtra(IntersectionOverlayService.EXTRA_PREVIEW, true);
-                startService(i);
+                startForegroundService(i);
             }
         } else {
             if (overlayEnabled != null && overlayEnabled.isChecked()) {
                 Intent i = new Intent(this, IntersectionOverlayService.class);
                 i.setAction(IntersectionOverlayService.ACTION_SET_PREVIEW);
                 i.putExtra(IntersectionOverlayService.EXTRA_PREVIEW, false);
-                startService(i);
+                startForegroundService(i);
             } else {
                 stopOverlayService();
             }
@@ -406,6 +414,16 @@ public class MainActivity extends Activity {
 
     @Override
     public void onRequestPermissionsResult(int code, String[] perms, int[] results) {
+        if (code == 2) {
+            // Background location result: re-promote running services if granted
+            if (results.length > 0 && results[0] == PackageManager.PERMISSION_GRANTED) {
+                localNote = "";
+                if (V2xService.active) startForegroundService(new Intent(this, V2xService.class).setAction(V2xService.ACTION_START));
+                if (IntersectionOverlayService.running) startOverlayService(IntersectionOverlayService.previewActive);
+            }
+            render();
+            return;
+        }
         for (int r : results) if (r != PackageManager.PERMISSION_GRANTED) {
             pendingOpenDriveView = false;
             pendingEnableOverlay = false;

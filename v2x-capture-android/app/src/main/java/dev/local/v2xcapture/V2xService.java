@@ -391,8 +391,16 @@ public class V2xService extends Service {
         }
         if (!active) {
             startSession();
-        } else if (useUsb) {
-            connectUsb();
+        } else {
+            // Re-promote FGS (e.g., upgrade to LOCATION once app is opened or bg location granted)
+            startForegroundNotif();
+            if (locations != null && checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED) {
+                try {
+                    locations.removeUpdates(gpsListener);
+                    locations.requestLocationUpdates(LocationManager.GPS_PROVIDER, 1000, 0, gpsListener, Looper.getMainLooper());
+                } catch (SecurityException ignored) { }
+            }
+            if (useUsb) connectUsb();
         }
         return START_STICKY;
     }
@@ -540,7 +548,11 @@ public class V2xService extends Service {
         usbPermissionPending = false;
         active = true;
         if (locations != null && checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED) {
-            try { locations.requestLocationUpdates(LocationManager.GPS_PROVIDER, 1000, 0, gpsListener, Looper.getMainLooper()); }
+            try {
+                locations.requestLocationUpdates(LocationManager.GPS_PROVIDER, 1000, 0, gpsListener, Looper.getMainLooper());
+                Location last = locations.getLastKnownLocation(LocationManager.GPS_PROVIDER);
+                if (last != null) lastFix = last;
+            }
             catch (SecurityException ignored) { }
         }
         if (ble) scan();
