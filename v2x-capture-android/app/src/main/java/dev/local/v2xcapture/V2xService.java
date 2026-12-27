@@ -140,7 +140,7 @@ public class V2xService extends Service {
     private CaptureGuardrails guardrails = new CaptureGuardrails(CaptureGuardrails.RecordingMode.DECODED_ONLY, 0);
     private final Object decodedLogLock = new Object();
     private PrintWriter decodedLog, gpsLog;
-    private long decodedSpatCount, decodedMapCount, lastGpsLogMs;
+    private long decodedSpatCount, decodedMapCount, decodedCv2xCount, decodedDsrcCount, lastGpsLogMs;
     private volatile Location lastFix;
     private File sessionDir;
     private String note = "idle";
@@ -462,6 +462,8 @@ public class V2xService extends Service {
             closeSessionLogsLocked();
             decodedSpatCount = 0;
             decodedMapCount = 0;
+            decodedCv2xCount = 0;
+            decodedDsrcCount = 0;
             lastGpsLogMs = 0;
             if (sessionDir == null) return;
             if (!sessionDir.isDirectory() && !sessionDir.mkdirs()) return;
@@ -470,7 +472,7 @@ public class V2xService extends Service {
                 boolean dFresh = !df.exists();
                 decodedLog = new PrintWriter(new FileOutputStream(df, true), false, StandardCharsets.UTF_8);
                 if (dFresh) {
-                    decodedLog.println("host_utc,type,intersection_id,lat,lon,speed_mps,summary");
+                    decodedLog.println("host_utc,radio,type,intersection_id,lat,lon,speed_mps,summary");
                     decodedLog.flush();
                 }
                 File gf = new File(sessionDir, "gps.csv");
@@ -507,13 +509,16 @@ public class V2xService extends Service {
             } else {
                 return;
             }
+            String radio = o.optString("radio", "CV2X");
             Location fix = lastFix;
             synchronized (decodedLogLock) {
                 if ("SPAT".equals(type)) decodedSpatCount++;
                 else decodedMapCount++;
+                if ("DSRC".equals(radio)) decodedDsrcCount++;
+                else decodedCv2xCount++;
                 if (decodedLog != null) {
-                    decodedLog.printf(Locale.US, "%s,%s,%d,%s,%s,%s,\"%s\"%n",
-                            Instant.now(), type, ixId,
+                    decodedLog.printf(Locale.US, "%s,%s,%s,%d,%s,%s,%s,\"%s\"%n",
+                            Instant.now(), radio, type, ixId,
                             fix == null ? "" : String.format(Locale.US, "%.6f", fix.getLatitude()),
                             fix == null ? "" : String.format(Locale.US, "%.6f", fix.getLongitude()),
                             fix == null ? "" : String.format(Locale.US, "%.1f", fix.getSpeed()),
@@ -851,10 +856,10 @@ public class V2xService extends Service {
         Location fix = lastFix;
         long nowMs = SystemClock.elapsedRealtime();
         StringBuilder sb = new StringBuilder();
-        sb.append(String.format(Locale.US, "%s%nlogging  %s%ndecoded  SPaT=%d  MAP=%d%ngps  %s%n",
+        sb.append(String.format(Locale.US, "%s%nlogging  %s%ndecoded  SPaT=%d  MAP=%d  (CV2X=%d  DSRC=%d)%ngps  %s%n",
                 note,
                 active ? guardrails.statusSummary(nowMs) : "idle",
-                decodedSpatCount, decodedMapCount,
+                decodedSpatCount, decodedMapCount, decodedCv2xCount, decodedDsrcCount,
                 fix == null ? "no fix" : String.format(Locale.US, "%.5f, %.5f ±%.0fm", fix.getLatitude(), fix.getLongitude(), fix.getAccuracy())));
         synchronized (receivers) {
             if (receivers.isEmpty()) sb.append("\nno receivers yet\n");
