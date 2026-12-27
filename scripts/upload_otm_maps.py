@@ -421,7 +421,19 @@ def collect_local_maps(root: Path, extra_paths: list[str]) -> dict[int, tuple[st
             with open(p, errors="ignore") as f:
                 first = f.readline()
                 f.seek(0)
-                if "message" in first and "hex" in first:
+                if "uper_hex" in first:
+                    for row in csv.DictReader(f):
+                        hx = (row.get("uper_hex") or "").strip()
+                        if not hx:
+                            continue
+                        uper = bytes.fromhex(hx)
+                        parsed = parse_map_uper_summary(uper)
+                        if not parsed:
+                            continue
+                        iid, name, lat, lon = parsed
+                        if iid not in found or len(uper) > len(found[iid][3]):
+                            found[iid] = (name, lat, lon, uper, p)
+                elif "message" in first and "hex" in first:
                     for row in csv.DictReader(f):
                         msg = (row.get("message") or "").strip()
                         if not msg.startswith("MAP:"):
