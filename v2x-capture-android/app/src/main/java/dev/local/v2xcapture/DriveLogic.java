@@ -12,6 +12,7 @@ import java.util.Map;
  */
 final class DriveLogic {
     static final double LOOKAHEAD_M = 300;      // how far before the stop bar an approach counts
+    static final double NEXT_LOOKAHEAD_M = 600; // extended lookahead for downstream corridor lights
     static final double MAX_HEADING_DIFF = 35;  // degrees between travel direction and the lane
     static final double STOP_BAR_SLACK_M = 10;  // a fix this far past the stop bar still counts (GPS error at the line)
     static final double LANE_LEVEL_ACCURACY_M = 2.0;
@@ -35,45 +36,76 @@ final class DriveLogic {
         final Map<Character, Integer> movements = new LinkedHashMap<>();
     }
 
-    /** Best approach ahead, or null. laneWidthM is the MAP lane width. */
+    /** Best (nearest on-road) approach ahead within LOOKAHEAD_M, or null. laneWidthM is the MAP lane width. */
     static Match match(List<Lane> lanes, double lat, double lon, double headingDeg, double accuracyM, double laneWidthM) {
-        Lane best = null, second = null;
-        double bestD = Double.MAX_VALUE, secondD = Double.MAX_VALUE, bestAlong = 0;
+        List<Match> all = matchAll(lanes, lat, lon, headingDeg, accuracyM, laneWidthM, LOOKAHEAD_M);
+        return all.isEmpty() ? null : all.get(0);
+    }
+
+    /**
+     * All matched approaches ahead within maxLookaheadM (at most one per intersection), ordered
+     * on-road approaches first and nearest stop bar first within the same cross-track tier.
+     */
+    static List<Match> matchAll(List<Lane> lanes, double lat, double lon, double headingDeg,
+                                double accuracyM, double laneWidthM, double maxLookaheadM) {
+        double maxCross = 3 * laneWidthM + accuracyM;
+        double onRoadCross = 1.5 * laneWidthM + accuracyM;
+        Map<Integer, Lane> bestLane = new LinkedHashMap<>();
+        Map<Integer, double[]> bestFit = new LinkedHashMap<>();
         for (Lane l : lanes) {
             if (l.points.length < 2) continue;
-            double[] r = fit(l, lat, lon, headingDeg);
-            if (r == null) continue;
-            if (r[0] < bestD) { second = best; secondD = bestD; best = l; bestD = r[0]; bestAlong = r[1]; }
-            else if (r[0] < secondD) { second = l; secondD = r[0]; }
-        }
-        if (best == null || bestD > 3 * laneWidthM + accuracyM) return null; // not on any approach
-        Match m = new Match();
-        m.intersection = best.intersection;
-        m.approach = best.approach;
-        m.toStopBarM = bestAlong;
-        m.crossTrackM = bestD;
-        // Always include all movements on the matched approach rather than guessing a single lane
-        // from GPS cross-track offset (which can hide the lane the driver is actually in).
-        for (Lane l : lanes) {
-            if (l.intersection == best.intersection && l.approach == best.approach) {
-                for (Map.Entry<Character, Integer> e : l.movements.entrySet()) m.movements.putIfAbsent(e.getKey(), e.getValue());
+            double[] r = fit(l, lat, lon, headingDeg, maxLookaheadM);
+            if (r == null || r[0] > maxCross) continue;
+            double[] prev = bestFit.get(l.intersection);
+            if (prev == null || r[0] < prev[0] - 0.5 || (Math.abs(r[0] - prev[0]) <= 0.5 && r[1] < prev[1])) {
+                bestLane.put(l.intersection, l);
+                bestFit.put(l.intersection, r);
             }
         }
-        return m;
+        List<Match> out = new ArrayList<>(bestLane.size());
+        for (Map.Entry<Integer, Lane> entry : bestLane.entrySet()) {
+            Lane best = entry.getValue();
+            double[] r = bestFit.get(entry.getKey());
+            Match m = new Match();
+            m.intersection = best.intersection;
+            m.approach = best.approach;
+            m.crossTrackM = r[0];
+            m.toStopBarM = r[1];
+            // Always include all movements on the matched approach rather than guessing a single lane
+            // from GPS cross-track offset (which can hide the lane the driver is actually in).
+            for (Lane l : lanes) {
+                if (l.intersection == best.intersection && l.approach == best.approach) {
+                    for (Map.Entry<Character, Integer> e : l.movements.entrySet()) {
+                        m.movements.putIfAbsent(e.getKey(), e.getValue());
+                    }
+                }
+            }
+            out.add(m);
+        }
+        out.sort((a, b) -> {
+            boolean onA = a.crossTrackM <= onRoadCross;
+            boolean onB = b.crossTrackM <= onRoadCross;
+            if (onA != onB) return onA ? -1 : 1;
+            if (Math.abs(a.toStopBarM - b.toStopBarM) > 5.0) {
+                return Double.compare(a.toStopBarM, b.toStopBarM);
+            }
+            return Double.compare(a.crossTrackM, b.crossTrackM);
+        });
+        return out;
     }
 
     /** [cross-track m, distance to stop bar m] if the fix is on this lane's approach, else null. */
-    private static double[] fit(Lane l, double lat, double lon, double headingDeg) {
+    private static double[] fit(Lane l, double lat, double lon, double headingDeg, double lookaheadM) {
         double lat0 = l.points[0][0], lon0 = l.points[0][1];
-        // lane as a polyline from the stop bar upstream, extended straight to LOOKAHEAD_M
+        // lane as a polyline from the stop bar upstream, extended straight to lookaheadM
         List<double[]> pts = new ArrayList<>();
         for (double[] p : l.points) pts.add(enu(lat0, lon0, p[0], p[1]));
         double[] a = pts.get(pts.size() - 2), b = pts.get(pts.size() - 1);
         double len = 0;
         for (int i = 1; i < pts.size(); i++) len += dist(pts.get(i - 1), pts.get(i));
         double seg = dist(a, b);
-        if (len < LOOKAHEAD_M && seg > 0) {
-            double k = (LOOKAHEAD_M - len) / seg;
+        if (len < lookaheadM && seg > 0) {
+            double k = (lookaheadM - len) / seg;
             pts.add(new double[]{b[0] + (b[0] - a[0]) * k, b[1] + (b[1] - a[1]) * k});
         }
         double[] p = enu(lat0, lon0, lat, lon);

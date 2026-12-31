@@ -256,6 +256,7 @@ public class MainActivity extends Activity {
         }
         updateToggleLabel();
         updateOverlayPreviewLabel();
+        if (V2xService.active) V2xService.retryUsbIfNeeded();
         render();
     }
 

@@ -74,6 +74,8 @@ public class IntersectionOverlayService extends Service {
     private static final int NOTIF_ID = 4201;
     private static final int TICK_MS = 100;
     private static final long PREDICT_MAX_MS = 2000;
+    private static final int MAX_NEXT_ROWS = 2;
+    private static final long SPAT_FRESH_MS = 15_000L;
     private static final String PREFS = "overlay_prefs";
     private static final String KEY_X = "pos_x";
     private static final String KEY_Y = "pos_y";
@@ -100,15 +102,17 @@ public class IntersectionOverlayService extends Service {
     private SpatReplay replay;
     private ScreenmateHudTheme theme = new ScreenmateHudTheme(true, ScreenmateHudTheme.DEFAULT_TRANSPARENCY);
 
-    // Overlay views (Design A)
-    private LinearLayout rootCard;
+    // Overlay views (Design A + optional multi-row "Next ahead" corridor footer)
+    private LinearLayout rootCard, mainRow;
     private ApproachView approachView;
     private LinearLayout middleCol, headerRow, movementBar, cyclesCol, cyclesList;
-    private View divider;
+    private View divider, nextDivider;
+    private LinearLayout nextList;
     private TextView distText, nameText, cyclesHeader;
     private boolean attached = false;
     private String barKey = "";
     private String cyclesKey = "";
+    private String nextKey = "";
 
     // Live position & match state
     private DriveLogic.Match held;
@@ -240,6 +244,7 @@ public class IntersectionOverlayService extends Service {
         theme = ScreenmateHudTheme.read(getContentResolver());
         barKey = "";
         cyclesKey = "";
+        nextKey = "";
         applyLayoutStyle();
     }
 
@@ -382,12 +387,15 @@ public class IntersectionOverlayService extends Service {
 
     private void buildOverlayView() {
         rootCard = new LinearLayout(this);
-        rootCard.setOrientation(LinearLayout.HORIZONTAL);
-        rootCard.setGravity(Gravity.CENTER_VERTICAL);
+        rootCard.setOrientation(LinearLayout.VERTICAL);
+
+        mainRow = new LinearLayout(this);
+        mainRow.setOrientation(LinearLayout.HORIZONTAL);
+        mainRow.setGravity(Gravity.CENTER_VERTICAL);
 
         // Left: rounded intersection graphic
         approachView = new ApproachView(this);
-        rootCard.addView(approachView);
+        mainRow.addView(approachView);
 
         // Middle: distance + name header, above all approach direction cards
         middleCol = new LinearLayout(this);
@@ -411,11 +419,11 @@ public class IntersectionOverlayService extends Service {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         middleCol.addView(movementBar, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-        rootCard.addView(middleCol);
+        mainRow.addView(middleCol);
 
         // Vertical divider
         divider = new View(this);
-        rootCard.addView(divider);
+        mainRow.addView(divider);
 
         // Right: Signal cycles
         cyclesCol = new LinearLayout(this);
@@ -430,7 +438,20 @@ public class IntersectionOverlayService extends Service {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         cyclesCol.addView(cyclesList, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-        rootCard.addView(cyclesCol);
+        mainRow.addView(cyclesCol);
+
+        rootCard.addView(mainRow, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        // Optional multi-row "Next ahead" corridor footer (hidden when only 1 light is ahead)
+        nextDivider = new View(this);
+        nextDivider.setVisibility(View.GONE);
+        rootCard.addView(nextDivider);
+        nextList = new LinearLayout(this);
+        nextList.setOrientation(LinearLayout.VERTICAL);
+        nextList.setVisibility(View.GONE);
+        rootCard.addView(nextList, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         wmParams = new WindowManager.LayoutParams(
                 WindowManager.LayoutParams.WRAP_CONTENT,
@@ -561,8 +582,17 @@ public class IntersectionOverlayService extends Service {
         cyclesHeader.setTextColor(theme.secondaryTextColor());
         cyclesHeader.setPadding(0, 0, 0, UiScale.ipx(4, d, sc));
 
+        // Horizontal divider above optional "Next ahead" rows
+        LinearLayout.LayoutParams ndLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, Math.max(1, UiScale.ipx(1f, d, sc)));
+        ndLp.topMargin = UiScale.ipx(9, d, sc);
+        ndLp.bottomMargin = UiScale.ipx(7, d, sc);
+        nextDivider.setLayoutParams(ndLp);
+        nextDivider.setBackgroundColor(theme.dividerColor());
+
         barKey = "";
         cyclesKey = "";
+        nextKey = "";
         if (attached && wm != null) {
             try { wm.updateViewLayout(rootCard, wmParams); } catch (Exception ignored) { }
         }
@@ -624,6 +654,20 @@ public class IntersectionOverlayService extends Service {
         return g == null ? new DriveLogic.GroupNow(group, 'U', -1, -1) : SpatReplay.now(group, g, nowMs);
     }
 
+    /** True if at least one approach movement has received a non-unknown SPaT recently. */
+    private boolean hasFreshSpat(int ixId, DriveLogic.Match m, long nowMs) {
+        if (replay == null || m == null) return false;
+        Map<Integer, SpatReplay.Group> ix = replay.state.get(ixId);
+        if (ix == null || ix.isEmpty()) return false;
+        for (Integer gid : m.movements.values()) {
+            SpatReplay.Group g = ix.get(gid);
+            if (g != null && g.state != 'U' && nowMs - g.rowTimeMs <= SPAT_FRESH_MS) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     private void render() {
         if (previewActive) {
             renderPreview();
@@ -632,9 +676,24 @@ public class IntersectionOverlayService extends Service {
         long nowMs = System.currentTimeMillis();
         Ix ixNear = null;
         DriveLogic.Match m = null;
+        List<DriveLogic.Match> corridor = java.util.Collections.emptyList();
         if (!Double.isNaN(posLat) && !intersections.isEmpty()) {
             Ix any = intersections.values().iterator().next();
-            m = DriveLogic.match(ingressLanes, posLat, posLon, posHeading, posAccuracy, any.laneWidthM);
+            corridor = DriveLogic.matchAll(ingressLanes, posLat, posLon, posHeading,
+                    posAccuracy, any.laneWidthM, DriveLogic.NEXT_LOOKAHEAD_M);
+            // Primary card: prefer the nearest match within LOOKAHEAD_M that has fresh live SPaT,
+            // falling back to the nearest mapped match within LOOKAHEAD_M if none have SPaT yet.
+            DriveLogic.Match fallback = null;
+            for (DriveLogic.Match cand : corridor) {
+                if (cand.toStopBarM > DriveLogic.LOOKAHEAD_M) continue;
+                if (!intersections.containsKey(cand.intersection)) continue;
+                if (fallback == null) fallback = cand;
+                if (hasFreshSpat(cand.intersection, cand, nowMs)) {
+                    m = cand;
+                    break;
+                }
+            }
+            if (m == null) m = fallback;
             if (m != null) ixNear = intersections.get(m.intersection);
         }
         boolean inside = false;
@@ -673,6 +732,20 @@ public class IntersectionOverlayService extends Service {
         nameText.setText("  ·  " + ixNear.name);
         updateMovementBar(ixId, m, g -> groupNow(ixId, g, nowMs), g -> replay == null ? null : replay.yellowTenths.get(ixId + ":" + g));
         updateCycles(ixNear, m, compass(heldBearing), g -> groupNow(ixId, g, nowMs));
+
+        // Option A multi-row: up to 2 downstream live-SPaT intersections ahead on the same corridor
+        List<NextRowData> nextRows = new ArrayList<>(MAX_NEXT_ROWS);
+        for (DriveLogic.Match cand : corridor) {
+            if (nextRows.size() >= MAX_NEXT_ROWS) break;
+            if (cand.intersection == ixId) continue;
+            if (!inside && cand.toStopBarM <= m.toStopBarM) continue;
+            Ix nix = intersections.get(cand.intersection);
+            if (nix == null || !hasFreshSpat(cand.intersection, cand, nowMs)) continue;
+            String tag = nextRows.isEmpty() ? "NEXT" : ("+" + (nextRows.size() + 1));
+            nextRows.add(buildNextRowData(tag, cand.toStopBarM, nix.name, cand,
+                    g -> groupNow(cand.intersection, g, nowMs)));
+        }
+        updateNextAhead(nextRows);
     }
 
     /** Live-ticking preview mode so the user can drag and size the HUD box while parked. */
@@ -767,6 +840,24 @@ public class IntersectionOverlayService extends Service {
         YellowLookup yLookup = g -> g == straightGrp ? 40 : null;
         updateMovementBar(ix.id, m, lookup, yLookup);
         updateCycles(ix, m, compass(bearing), lookup);
+
+        // Show one realistic NEXT row in Preview so the user can check corridor height/placement
+        String nextName = "Next Intersection Ahead";
+        for (Ix other : intersections.values()) {
+            if (other.id != ix.id && other.name != null && !other.name.isEmpty()) {
+                nextName = other.name;
+                break;
+            }
+        }
+        double nLeft = 24.0 - (elapsed % 24.0);
+        double nThru = 16.0 - (elapsed % 16.0);
+        char nThruSt = nThru <= 3.5 ? 'Y' : 'G';
+        List<NextPillData> demoPills = new ArrayList<>();
+        demoPills.add(new NextPillData("L", 'R', DriveLogic.secs(nLeft, nLeft).replace(" s", "s")));
+        demoPills.add(new NextPillData("SR", nThruSt, DriveLogic.secs(nThru, nThru).replace(" s", "s")));
+        List<NextRowData> previewNext = new ArrayList<>(1);
+        previewNext.add(new NextRowData("NEXT", "240 m", nextName, demoPills));
+        updateNextAhead(previewNext);
     }
 
     private interface GroupLookup { DriveLogic.GroupNow get(int group); }
@@ -972,6 +1063,194 @@ public class IntersectionOverlayService extends Service {
                 if (mine) sb.setSpan(new StyleSpan(Typeface.BOLD), d0, sb.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
             }
             dirs.setText(sb);
+        }
+    }
+
+    private static final class NextPillData {
+        final String mv;
+        final char state;
+        final String timer;
+
+        NextPillData(String mv, char state, String timer) {
+            this.mv = mv;
+            this.state = state;
+            this.timer = timer;
+        }
+    }
+
+    private static final class NextRowData {
+        final String tag, dist, name;
+        final List<NextPillData> pills;
+
+        NextRowData(String tag, String dist, String name, List<NextPillData> pills) {
+            this.tag = tag;
+            this.dist = dist;
+            this.name = name;
+            this.pills = pills;
+        }
+    }
+
+    private NextRowData buildNextRowData(String tag, double distM, String name,
+                                         DriveLogic.Match m, GroupLookup lookup) {
+        Map<Integer, StringBuilder> icons = new LinkedHashMap<>();
+        for (char c : "ULSR".toCharArray()) {
+            Integer g = m.movements.get(c);
+            if (g == null) continue;
+            icons.computeIfAbsent(g, k -> new StringBuilder()).append(c);
+        }
+        List<NextPillData> pills = new ArrayList<>(icons.size());
+        for (Map.Entry<Integer, StringBuilder> e : icons.entrySet()) {
+            DriveLogic.GroupNow gn = lookup.get(e.getKey());
+            String timer = (gn.tentative ? "~" : "") + DriveLogic.secs(gn.minS, gn.maxS).replace(" s", "s");
+            pills.add(new NextPillData(e.getValue().toString(), gn.state, timer));
+        }
+        return new NextRowData(tag, String.format(Locale.US, "%.0f m", distM), name, pills);
+    }
+
+    private void updateNextAhead(List<NextRowData> rows) {
+        if (rows == null || rows.isEmpty()) {
+            if (nextDivider.getVisibility() != View.GONE) {
+                nextDivider.setVisibility(View.GONE);
+                nextList.setVisibility(View.GONE);
+                nextList.removeAllViews();
+                nextKey = "";
+            }
+            return;
+        }
+        nextDivider.setVisibility(View.VISIBLE);
+        nextList.setVisibility(View.VISIBLE);
+
+        float d = UiScale.stableDensity(this);
+        float sc = uiScale.getOverall();
+        float bSc = uiScale.bannerScale();
+        StringBuilder sig = new StringBuilder();
+        sig.append(rows.size()).append(':').append(Math.round(sc * 100f)).append(':')
+                .append(Math.round(bSc * 100f)).append(':').append(theme.alphaByte(1f)).append(':').append(theme.dark);
+        for (NextRowData row : rows) sig.append('|').append(row.pills.size());
+        if (!sig.toString().equals(nextKey)) {
+            nextKey = sig.toString();
+            nextList.removeAllViews();
+            int rowGap = UiScale.ipx(6, d, sc);
+            int pillGap = UiScale.ipx(6, d, sc);
+            float tagRadius = UiScale.px(5, d, sc);
+            int tagBgCol = theme.dark ? Color.argb(24, 255, 255, 255) : Color.argb(20, 0, 0, 0);
+            int tagStrokeCol = theme.dark ? Color.argb(38, 255, 255, 255) : Color.argb(34, 0, 0, 0);
+            for (int i = 0; i < rows.size(); i++) {
+                LinearLayout rowView = new LinearLayout(this);
+                rowView.setOrientation(LinearLayout.HORIZONTAL);
+                rowView.setGravity(Gravity.CENTER_VERTICAL);
+
+                TextView tagTv = new TextView(this);
+                tagTv.setGravity(Gravity.CENTER);
+                tagTv.setTypeface(Typeface.DEFAULT_BOLD);
+                tagTv.setSingleLine(true);
+                UiScale.applyTextPx(tagTv, 10f, d, sc);
+                tagTv.setTextColor(theme.secondaryTextColor());
+                tagTv.setPadding(UiScale.ipx(4, d, sc), UiScale.ipx(2, d, sc), UiScale.ipx(4, d, sc), UiScale.ipx(2, d, sc));
+                GradientDrawable tagBg = new GradientDrawable();
+                tagBg.setCornerRadius(tagRadius);
+                tagBg.setColor(tagBgCol);
+                tagBg.setStroke(Math.max(1, UiScale.ipx(1f, d, sc)), tagStrokeCol);
+                tagTv.setBackground(tagBg);
+                LinearLayout.LayoutParams tLp = new LinearLayout.LayoutParams(
+                        UiScale.ipx(44, d, sc), ViewGroup.LayoutParams.WRAP_CONTENT);
+                tLp.setMarginEnd(UiScale.ipx(8, d, sc));
+                rowView.addView(tagTv, tLp);
+
+                TextView distTv = new TextView(this);
+                distTv.setTypeface(Typeface.DEFAULT_BOLD);
+                distTv.setSingleLine(true);
+                UiScale.applyTextPx(distTv, 13.5f, d, sc);
+                distTv.setTextColor(Color.rgb(110, 195, 255));
+                LinearLayout.LayoutParams dLp = new LinearLayout.LayoutParams(
+                        UiScale.ipx(52, d, sc), ViewGroup.LayoutParams.WRAP_CONTENT);
+                dLp.setMarginEnd(UiScale.ipx(6, d, sc));
+                rowView.addView(distTv, dLp);
+
+                TextView nameTv = new TextView(this);
+                nameTv.setSingleLine(true);
+                nameTv.setEllipsize(TextUtils.TruncateAt.END);
+                UiScale.applyTextPx(nameTv, 13.5f, d, sc);
+                nameTv.setTextColor(theme.primaryTextColor());
+                LinearLayout.LayoutParams nLp = new LinearLayout.LayoutParams(
+                        0, ViewGroup.LayoutParams.WRAP_CONTENT, 1);
+                nLp.setMarginEnd(UiScale.ipx(8, d, sc));
+                rowView.addView(nameTv, nLp);
+
+                LinearLayout pillsRow = new LinearLayout(this);
+                pillsRow.setOrientation(LinearLayout.HORIZONTAL);
+                pillsRow.setGravity(Gravity.CENTER_VERTICAL);
+                int pillCount = rows.get(i).pills.size();
+                for (int p = 0; p < pillCount; p++) {
+                    LinearLayout pill = new LinearLayout(this);
+                    pill.setOrientation(LinearLayout.HORIZONTAL);
+                    pill.setGravity(Gravity.CENTER_VERTICAL);
+
+                    View accent = new View(this);
+                    pill.addView(accent, new LinearLayout.LayoutParams(
+                            Math.max(3, UiScale.ipx(3.5f, d, sc)), ViewGroup.LayoutParams.MATCH_PARENT));
+
+                    TextView label = new TextView(this);
+                    label.setGravity(Gravity.CENTER_VERTICAL);
+                    label.setTextColor(Color.WHITE);
+                    label.setTypeface(Typeface.DEFAULT_BOLD);
+                    label.setSingleLine(true);
+                    UiScale.applyTextPx(label, 13.5f, d, sc);
+                    label.setPadding(UiScale.ipx(7, d, sc), UiScale.ipx(3, d, sc), UiScale.ipx(8, d, sc), UiScale.ipx(3, d, sc));
+                    pill.addView(label, new LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+                    LinearLayout.LayoutParams pLp = new LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                    if (p > 0) pLp.setMarginStart(pillGap);
+                    pillsRow.addView(pill, pLp);
+                }
+                rowView.addView(pillsRow, new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+                LinearLayout.LayoutParams rLp = new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                if (i > 0) rLp.topMargin = rowGap;
+                nextList.addView(rowView, rLp);
+            }
+        }
+
+        float pillRadius = UiScale.px(7, d, sc);
+        int iconPx = UiScale.ipx(15, d, sc);
+        int iconPad = UiScale.ipx(4, d, sc);
+        for (int i = 0; i < rows.size(); i++) {
+            NextRowData rd = rows.get(i);
+            LinearLayout rowView = (LinearLayout) nextList.getChildAt(i);
+            ((TextView) rowView.getChildAt(0)).setText(rd.tag);
+            ((TextView) rowView.getChildAt(1)).setText(rd.dist);
+            ((TextView) rowView.getChildAt(2)).setText(rd.name);
+            LinearLayout pillsRow = (LinearLayout) rowView.getChildAt(3);
+            for (int p = 0; p < rd.pills.size(); p++) {
+                NextPillData pd = rd.pills.get(p);
+                LinearLayout pill = (LinearLayout) pillsRow.getChildAt(p);
+                View accent = pill.getChildAt(0);
+                TextView label = (TextView) pill.getChildAt(1);
+
+                int baseColor = pd.state == 'U' ? Color.rgb(65, 68, 76) : IntersectionsActivity.color(pd.state);
+                int darkFill = Color.rgb(Color.red(baseColor) * 6 / 10, Color.green(baseColor) * 6 / 10, Color.blue(baseColor) * 6 / 10);
+                GradientDrawable pillBg = new GradientDrawable();
+                pillBg.setCornerRadius(pillRadius);
+                pillBg.setColor(theme.tileColor(darkFill));
+                pill.setBackground(pillBg);
+
+                GradientDrawable accBg = new GradientDrawable();
+                accBg.setCornerRadii(new float[]{pillRadius, pillRadius, 0, 0, 0, 0, pillRadius, pillRadius});
+                accBg.setColor(baseColor);
+                accent.setBackground(accBg);
+
+                String iconTag = pd.mv + "@" + iconPx;
+                if (!iconTag.equals(label.getTag())) {
+                    label.setTag(iconTag);
+                    label.setCompoundDrawablesWithIntrinsicBounds(new MovementIcon(pd.mv, iconPx, Color.WHITE), null, null, null);
+                    label.setCompoundDrawablePadding(iconPad);
+                }
+                label.setText(pd.timer);
+            }
         }
     }
 

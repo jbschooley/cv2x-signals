@@ -1,6 +1,7 @@
 package dev.local.v2xcapture;
 
 import android.Manifest;
+import android.app.KeyguardManager;
 import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
@@ -34,6 +35,7 @@ import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
 import android.os.ParcelUuid;
+import android.os.PowerManager;
 import android.os.SystemClock;
 import android.util.Log;
 import org.json.JSONException;
@@ -88,9 +90,31 @@ public class V2xService extends Service {
             "cvhit", "cvq", "cvtx", "cvdec", "cvsnr", "cvlevel", "cvfloor",
             "bursts", "cp_rej", "scan_us", "cp_us", "drain_us", "ovr", "floor");
     private static final int MAX_WATCHDOG_RESETS = 5;
+    static final long USB_PERMISSION_TIMEOUT_MS = 30_000L;
 
     interface StatusListener {
         void onStatusChanged();
+    }
+
+    /**
+     * Pure gate deciding whether to call UsbManager.requestPermission() now:
+     * never fire into the void while the screen is off/locked (cold boot at 4 AM), and expire any
+     * dropped request after USB_PERMISSION_TIMEOUT_MS so it can't stay wedged all day.
+     */
+    static boolean shouldRequestUsbPermission(boolean interactive, boolean locked,
+                                              boolean pending, long elapsedSinceAskMs,
+                                              boolean deniedThisWake) {
+        if (!interactive || locked || deniedThisWake) return false;
+        return !pending || elapsedSinceAskMs >= USB_PERMISSION_TIMEOUT_MS;
+    }
+
+    static void retryUsbIfNeeded() {
+        V2xService svc = instance;
+        if (svc != null && active && svc.useUsb && svc.usbLink == null) {
+            svc.usbPermissionPending = false;
+            svc.usbPermissionDeniedThisWake = false;
+            svc.ui.post(svc::connectUsb);
+        }
     }
 
     static volatile boolean active = false;
@@ -131,6 +155,8 @@ public class V2xService extends Service {
     private ReceiverLink usbLink;
     private final Runnable usbRetry = this::connectUsb;
     private volatile boolean usbPermissionPending;
+    private volatile long usbPermissionAskedAtMs;
+    private volatile boolean usbPermissionDeniedThisWake;
     private volatile boolean mt7921ForceUsbReset;
     private volatile int mt7921WatchdogResets;
     private boolean ble;
@@ -391,6 +417,9 @@ public class V2xService extends Service {
         usbEvents.addAction(UsbManager.ACTION_USB_DEVICE_DETACHED);
         usbEvents.addAction(USB_PERMISSION);
         registerReceiver(usbReceiver, usbEvents, Context.RECEIVER_NOT_EXPORTED);
+        IntentFilter wakeEvents = new IntentFilter(Intent.ACTION_SCREEN_ON);
+        wakeEvents.addAction(Intent.ACTION_USER_PRESENT);
+        registerReceiver(wakeReceiver, wakeEvents, Context.RECEIVER_NOT_EXPORTED);
         startForegroundNotif();
     }
 
@@ -427,6 +456,7 @@ public class V2xService extends Service {
     public void onDestroy() {
         stopSession();
         try { unregisterReceiver(usbReceiver); } catch (Exception ignored) { }
+        try { unregisterReceiver(wakeReceiver); } catch (Exception ignored) { }
         if (instance == this) instance = null;
         notifyUi();
         super.onDestroy();
@@ -494,7 +524,7 @@ public class V2xService extends Service {
                 boolean dFresh = !df.exists();
                 decodedLog = new PrintWriter(new FileOutputStream(df, true), false, StandardCharsets.UTF_8);
                 if (dFresh) {
-                    decodedLog.println("host_utc,radio,type,intersection_id,lat,lon,speed_mps,summary");
+                    decodedLog.println("host_utc,radio,type,intersection_id,lat,lon,speed_mps,summary,uper_hex");
                     decodedLog.flush();
                 }
                 File gf = new File(sessionDir, "gps.csv");
@@ -532,6 +562,7 @@ public class V2xService extends Service {
                 return;
             }
             String radio = o.optString("radio", "CV2X");
+            String mapUperHex = "MAP".equals(type) ? o.optString("uper", "") : "";
             if (otmUploader != null) otmUploader.onDecodedMessage(o);
             Location fix = lastFix;
             synchronized (decodedLogLock) {
@@ -540,12 +571,13 @@ public class V2xService extends Service {
                 if ("DSRC".equals(radio)) decodedDsrcCount++;
                 else decodedCv2xCount++;
                 if (decodedLog != null) {
-                    decodedLog.printf(Locale.US, "%s,%s,%s,%d,%s,%s,%s,\"%s\"%n",
+                    decodedLog.printf(Locale.US, "%s,%s,%s,%d,%s,%s,%s,\"%s\",%s%n",
                             Instant.now(), radio, type, ixId,
                             fix == null ? "" : String.format(Locale.US, "%.6f", fix.getLatitude()),
                             fix == null ? "" : String.format(Locale.US, "%.6f", fix.getLongitude()),
                             fix == null ? "" : String.format(Locale.US, "%.1f", fix.getSpeed()),
-                            summary.replace('"', '\''));
+                            summary.replace('"', '\''),
+                            mapUperHex);
                     decodedLog.flush();
                 }
             }
@@ -580,6 +612,8 @@ public class V2xService extends Service {
         mt7921ForceUsbReset = false;
         mt7921WatchdogResets = 0;
         usbPermissionPending = false;
+        usbPermissionAskedAtMs = 0;
+        usbPermissionDeniedThisWake = false;
         active = true;
         if (locations != null && checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED) {
             try {
@@ -639,13 +673,25 @@ public class V2xService extends Service {
         }
         if (dev == null) return;
         if (!usb.hasPermission(dev)) {
-            if (usbPermissionPending) return;
+            PowerManager pm = getSystemService(PowerManager.class);
+            KeyguardManager km = getSystemService(KeyguardManager.class);
+            boolean interactive = pm == null || pm.isInteractive();
+            boolean locked = km != null && km.isKeyguardLocked();
+            long elapsed = SystemClock.elapsedRealtime() - usbPermissionAskedAtMs;
+            if (!shouldRequestUsbPermission(interactive, locked, usbPermissionPending, elapsed, usbPermissionDeniedThisWake)) {
+                if (!interactive || locked) {
+                    setNote("USB receiver waiting for screen wake / permission");
+                }
+                return;
+            }
             usbPermissionPending = true;
+            usbPermissionAskedAtMs = SystemClock.elapsedRealtime();
             Intent i = new Intent(USB_PERMISSION).setPackage(getPackageName());
             usb.requestPermission(dev, PendingIntent.getBroadcast(this, 0, i, PendingIntent.FLAG_MUTABLE));
             return;
         }
         usbPermissionPending = false;
+        usbPermissionDeniedThisWake = false;
         boolean saveLogs = sessionDir != null && guardrails.savesDecodedLogs();
         boolean saveRaw = sessionDir != null && guardrails.savesRawIq();
         Receiver r;
@@ -690,18 +736,34 @@ public class V2xService extends Service {
             if (!isUsbReceiver(dev)) return;
             if (UsbManager.ACTION_USB_DEVICE_DETACHED.equals(i.getAction())) {
                 usbPermissionPending = false;
+                usbPermissionDeniedThisWake = false;
                 if (usbLink != null && dev.equals(usbLink.getDevice())) usbLink.detach();
             } else if (USB_PERMISSION.equals(i.getAction())) {
                 usbPermissionPending = false;
                 if (!i.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false)) {
+                    usbPermissionDeniedThisWake = true;
                     setNote("USB permission denied");
                 } else if (active && useUsb) {
+                    usbPermissionDeniedThisWake = false;
                     connectUsb();
                 }
             } else if (active && useUsb) {
+                usbPermissionPending = false;
+                usbPermissionDeniedThisWake = false;
                 connectUsb();
             }
             notifyUi();
+        }
+    };
+
+    private final BroadcastReceiver wakeReceiver = new BroadcastReceiver() {
+        @Override
+        public void onReceive(Context c, Intent i) {
+            if (!active || !useUsb || usbLink != null) return;
+            usbPermissionPending = false;
+            usbPermissionDeniedThisWake = false;
+            ui.removeCallbacks(usbRetry);
+            ui.postDelayed(usbRetry, 1500);
         }
     };
 

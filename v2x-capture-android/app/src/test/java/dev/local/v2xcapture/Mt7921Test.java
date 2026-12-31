@@ -68,4 +68,19 @@ public class Mt7921Test {
         assertEquals(0, Mt7921Link.Preset.GATE3_40M.cpThreshQ8);
         assertEquals(24, Mt7921Link.Preset.GATE1_40M_CP24.cpThreshQ8);
     }
+
+    @Test
+    public void usbPermissionDeferredWhileScreenOffAndExpiresAfterTimeout() {
+        // Screen off or locked (e.g. cold boot at 4 AM): never fire requestPermission into the void
+        assertFalse(V2xService.shouldRequestUsbPermission(false, false, false, 0, false));
+        assertFalse(V2xService.shouldRequestUsbPermission(true, true, false, 0, false));
+        // Screen awake and unlocked: request immediately
+        assertTrue(V2xService.shouldRequestUsbPermission(true, false, false, 0, false));
+        // Pending within timeout: do not spam duplicate dialogs
+        assertFalse(V2xService.shouldRequestUsbPermission(true, false, true, 10_000L, false));
+        // Dropped dialog past timeout: allow retry so cold boot cannot stay wedged all day
+        assertTrue(V2xService.shouldRequestUsbPermission(true, false, true, V2xService.USB_PERMISSION_TIMEOUT_MS, false));
+        // Explicit deny suppresses retries until next wake/replug
+        assertFalse(V2xService.shouldRequestUsbPermission(true, false, false, 60_000L, true));
+    }
 }

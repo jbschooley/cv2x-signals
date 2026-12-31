@@ -5,16 +5,24 @@ import android.content.SharedPreferences;
 import android.util.Log;
 import org.json.JSONArray;
 import org.json.JSONObject;
+import java.io.BufferedReader;
 import java.io.ByteArrayOutputStream;
 import java.io.EOFException;
 import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.InputStreamReader;
 import java.io.OutputStream;
+import java.io.OutputStreamWriter;
+import java.io.PrintWriter;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.SecureRandom;
+import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.ArrayBlockingQueue;
@@ -46,6 +54,7 @@ final class OpenTrafficMapUploader {
 
     private static final long MAP_MIN_INTERVAL_MS = 60_000L;
     private static final long SPAT_MIN_INTERVAL_MS = 500L;
+    private static final int MAX_PENDING_MAPS = 512;
 
     enum UploadMode {
         OFF("OpenTrafficMap upload: Off"),
@@ -67,12 +76,108 @@ final class OpenTrafficMapUploader {
         }
     }
 
-    private static final class QueuedFrame {
-        final byte[] packet;
-        final boolean isMap;
-        QueuedFrame(byte[] packet, boolean isMap) {
-            this.packet = packet;
-            this.isMap = isMap;
+    /** Pending MAP awaiting upload (persisted across cell dead zones and app/car restarts). */
+    static final class PendingMap {
+        final int id;
+        final double lat, lon;
+        final String uperHex;
+
+        PendingMap(int id, double lat, double lon, String uperHex) {
+            this.id = id;
+            this.lat = lat;
+            this.lon = lon;
+            this.uperHex = uperHex;
+        }
+    }
+
+    /** Disk-backed deduplicated FIFO store for pending MAP uploads. */
+    static final class PendingMapStore {
+        private final File file;
+        private final LinkedHashMap<Integer, PendingMap> maps = new LinkedHashMap<>();
+
+        PendingMapStore(File file) {
+            this.file = file;
+            load();
+        }
+
+        synchronized void put(PendingMap m) {
+            if (m == null || m.uperHex == null || m.uperHex.isEmpty()) return;
+            PendingMap existing = maps.get(m.id);
+            if (existing != null && existing.uperHex.equals(m.uperHex)) return;
+            maps.put(m.id, m);
+            while (maps.size() > MAX_PENDING_MAPS) {
+                Iterator<Integer> it = maps.keySet().iterator();
+                if (it.hasNext()) { it.next(); it.remove(); }
+            }
+            saveLocked();
+        }
+
+        synchronized PendingMap peekFirst() {
+            Iterator<PendingMap> it = maps.values().iterator();
+            return it.hasNext() ? it.next() : null;
+        }
+
+        synchronized void remove(int id, String uperHex) {
+            PendingMap cur = maps.get(id);
+            if (cur != null && cur.uperHex.equals(uperHex)) {
+                maps.remove(id);
+                saveLocked();
+            }
+        }
+
+        synchronized int size() {
+            return maps.size();
+        }
+
+        private void load() {
+            if (file == null || !file.isFile()) return;
+            try (BufferedReader r = new BufferedReader(
+                    new InputStreamReader(new FileInputStream(file), StandardCharsets.UTF_8))) {
+                for (String line; (line = r.readLine()) != null; ) {
+                    line = line.trim();
+                    if (line.isEmpty()) continue;
+                    try {
+                        JSONObject o = new JSONObject(line);
+                        int id = o.optInt("id", -1);
+                        double lat = o.optDouble("lat", Double.NaN);
+                        double lon = o.optDouble("lon", Double.NaN);
+                        String uper = o.optString("uper", "");
+                        if (id >= 0 && !Double.isNaN(lat) && !Double.isNaN(lon) && !uper.isEmpty()) {
+                            maps.put(id, new PendingMap(id, lat, lon, uper));
+                        }
+                    } catch (Exception ignored) { }
+                }
+            } catch (IOException ignored) { }
+        }
+
+        private void saveLocked() {
+            if (file == null) return;
+            File tmp = new File(file.getParentFile(), file.getName() + ".tmp");
+            try {
+                if (file.getParentFile() != null) file.getParentFile().mkdirs();
+                try (PrintWriter w = new PrintWriter(
+                        new OutputStreamWriter(new FileOutputStream(tmp), StandardCharsets.UTF_8))) {
+                    for (PendingMap m : maps.values()) {
+                        JSONObject o = new JSONObject();
+                        o.put("id", m.id);
+                        o.put("lat", m.lat);
+                        o.put("lon", m.lon);
+                        o.put("uper", m.uperHex);
+                        w.println(o.toString());
+                    }
+                }
+                if (!tmp.renameTo(file)) {
+                    // Fallback if renameTo fails on existing target
+                    try (FileInputStream in = new FileInputStream(tmp);
+                         FileOutputStream out = new FileOutputStream(file)) {
+                        byte[] buf = new byte[4096];
+                        for (int n; (n = in.read(buf)) > 0; ) out.write(buf, 0, n);
+                    }
+                    tmp.delete();
+                }
+            } catch (Exception ignored) {
+                tmp.delete();
+            }
         }
     }
 
@@ -83,7 +188,9 @@ final class OpenTrafficMapUploader {
     private Thread worker;
     private volatile SSLSocket activeSocket;
 
-    private final ArrayBlockingQueue<QueuedFrame> queue = new ArrayBlockingQueue<>(128);
+    private final PendingMapStore pendingMaps;
+    private final ArrayBlockingQueue<byte[]> spatQueue = new ArrayBlockingQueue<>(64);
+    private final Object sendSignal = new Object();
     private final ConcurrentHashMap<Integer, double[]> coordsById = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<Integer, Long> lastMapSentMs = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<Integer, Long> lastSpatSentMs = new ConcurrentHashMap<>();
@@ -101,6 +208,7 @@ final class OpenTrafficMapUploader {
             sp.edit().putString(KEY_NODE_ID, saved).apply();
         }
         this.nodeId = saved;
+        this.pendingMaps = new PendingMapStore(new File(ctx.getFilesDir(), "otm_pending_maps.jsonl"));
         seedCoordsFromCache(mapsCacheFile);
     }
 
@@ -150,7 +258,8 @@ final class OpenTrafficMapUploader {
 
     synchronized void stop() {
         running = false;
-        queue.clear();
+        spatQueue.clear();
+        synchronized (sendSignal) { sendSignal.notifyAll(); }
         SSLSocket s = activeSocket;
         activeSocket = null;
         if (s != null) {
@@ -174,24 +283,21 @@ final class OpenTrafficMapUploader {
                 double lon = m.optDouble("lon", Double.NaN);
                 if (id >= 0 && !Double.isNaN(lat) && !Double.isNaN(lon)) {
                     coordsById.put(id, new double[]{lat, lon});
-                    if (running && mode.uploadsMap()) {
+                    if (mode.uploadsMap()) {
                         String uperHex = msg.optString("uper", "");
                         if (!uperHex.isEmpty()) {
                             long now = System.currentTimeMillis();
                             Long prev = lastMapSentMs.get(id);
                             if (prev == null || now - prev >= MAP_MIN_INTERVAL_MS) {
-                                byte[] uper = hexToBytes(uperHex);
-                                if (uper != null && uper.length > 0) {
-                                    lastMapSentMs.put(id, now);
-                                    byte[] pkt = buildEtsiPacket(id, lat, lon, true, uper, wifiSeq.getAndIncrement(), now);
-                                    enqueue(new QueuedFrame(pkt, true));
-                                }
+                                lastMapSentMs.put(id, now);
+                                pendingMaps.put(new PendingMap(id, lat, lon, uperHex));
+                                synchronized (sendSignal) { sendSignal.notifyAll(); }
                             }
                         }
                     }
                 }
             }
-        } else if (msg.has("spat") && running && mode.uploadsSpat()) {
+        } else if (msg.has("spat") && running && mode.uploadsSpat() && "connected".equals(state)) {
             JSONObject s = msg.optJSONObject("spat");
             if (s == null) return;
             int id = s.optInt("id", -1);
@@ -206,23 +312,26 @@ final class OpenTrafficMapUploader {
             if (uper == null || uper.length == 0) return;
             lastSpatSentMs.put(id, now);
             byte[] pkt = buildEtsiPacket(id, ll[0], ll[1], false, uper, wifiSeq.getAndIncrement(), now);
-            enqueue(new QueuedFrame(pkt, false));
+            enqueueSpat(pkt);
         }
     }
 
-    private void enqueue(QueuedFrame frame) {
-        if (!queue.offer(frame)) {
-            queue.poll();
-            queue.offer(frame);
+    private void enqueueSpat(byte[] pkt) {
+        if (!spatQueue.offer(pkt)) {
+            spatQueue.poll();
+            spatQueue.offer(pkt);
         }
+        synchronized (sendSignal) { sendSignal.notifyAll(); }
     }
 
     String statusSummary() {
         UploadMode m = mode;
         if (m == UploadMode.OFF) return "off";
         String modeShort = m == UploadMode.MAP_ONLY ? "MAP only" : "MAP+SPaT";
-        return String.format(Locale.US, "%s  %s  sent MAP=%d SPaT=%d  (%s)",
-                modeShort, state, sentMaps.get(), sentSpats.get(), nodeId);
+        int pending = pendingMaps.size();
+        String pendingPart = pending > 0 ? String.format(Locale.US, " queued=%d", pending) : "";
+        return String.format(Locale.US, "%s  %s  sent MAP=%d SPaT=%d%s  (%s)",
+                modeShort, state, sentMaps.get(), sentSpats.get(), pendingPart, nodeId);
     }
 
     private void runLoop() {
@@ -260,15 +369,30 @@ final class OpenTrafficMapUploader {
                 long lastActivityMs = System.currentTimeMillis();
 
                 while (running && !sock.isClosed()) {
-                    QueuedFrame frame = queue.poll(5, TimeUnit.SECONDS);
                     long now = System.currentTimeMillis();
-                    if (frame != null) {
-                        out.write(buildMqttPublish(packetTopic, frame.packet, false));
+                    PendingMap pm = pendingMaps.peekFirst();
+                    if (pm != null) {
+                        byte[] uper = hexToBytes(pm.uperHex);
+                        if (uper != null && uper.length > 0) {
+                            byte[] pkt = buildEtsiPacket(
+                                    pm.id, pm.lat, pm.lon, true, uper, wifiSeq.getAndIncrement(), now);
+                            out.write(buildMqttPublish(packetTopic, pkt, false));
+                            out.flush();
+                            sentMaps.incrementAndGet();
+                            lastActivityMs = now;
+                        }
+                        pendingMaps.remove(pm.id, pm.uperHex);
+                        continue;
+                    }
+                    byte[] spatPkt = spatQueue.poll();
+                    if (spatPkt != null) {
+                        out.write(buildMqttPublish(packetTopic, spatPkt, false));
                         out.flush();
-                        if (frame.isMap) sentMaps.incrementAndGet();
-                        else sentSpats.incrementAndGet();
+                        sentSpats.incrementAndGet();
                         lastActivityMs = now;
-                    } else if (now - lastActivityMs >= 45_000L) {
+                        continue;
+                    }
+                    if (now - lastActivityMs >= 45_000L) {
                         out.write(new byte[]{(byte) 0xC0, 0x00}); // PINGREQ
                         out.flush();
                         lastActivityMs = now;
@@ -276,6 +400,11 @@ final class OpenTrafficMapUploader {
                     // Drain any incoming PINGRESP / broker packets without blocking
                     while (in.available() > 0) {
                         if (in.read() < 0) throw new EOFException("broker closed");
+                    }
+                    synchronized (sendSignal) {
+                        if (running && pendingMaps.size() == 0 && spatQueue.isEmpty()) {
+                            sendSignal.wait(5_000L);
+                        }
                     }
                 }
             } catch (Exception e) {

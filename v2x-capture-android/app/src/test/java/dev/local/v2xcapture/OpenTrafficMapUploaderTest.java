@@ -1,9 +1,14 @@
 package dev.local.v2xcapture;
 
+import java.io.File;
+import org.junit.Rule;
 import org.junit.Test;
+import org.junit.rules.TemporaryFolder;
 import static org.junit.Assert.*;
 
 public class OpenTrafficMapUploaderTest {
+    @Rule
+    public TemporaryFolder tmp = new TemporaryFolder();
 
     @Test
     public void etsiMapemPacketMatchesWireFormat() {
@@ -92,5 +97,35 @@ public class OpenTrafficMapUploaderTest {
         assertEquals('T', pkt[7]);
         assertEquals((byte) 0x04, pkt[8]);
         assertEquals((byte) 0x26, pkt[9]);
+    }
+
+    @Test
+    public void pendingMapStorePersistsDeduplicatesAndRemovesInFifoOrder() throws Exception {
+        File f = new File(tmp.getRoot(), "otm_pending_maps.jsonl");
+        OpenTrafficMapUploader.PendingMapStore store = new OpenTrafficMapUploader.PendingMapStore(f);
+        assertEquals(0, store.size());
+        store.put(new OpenTrafficMapUploader.PendingMap(2415, 36.1121, -115.1808, "deadbeef"));
+        store.put(new OpenTrafficMapUploader.PendingMap(8131, 37.0289, -113.6051, "cafebabe"));
+        // Duplicate of same id+uper is ignored
+        store.put(new OpenTrafficMapUploader.PendingMap(2415, 36.1121, -115.1808, "deadbeef"));
+        assertEquals(2, store.size());
+
+        // Reload from disk (simulating app/car restart after dead zone)
+        OpenTrafficMapUploader.PendingMapStore reloaded = new OpenTrafficMapUploader.PendingMapStore(f);
+        assertEquals(2, reloaded.size());
+        OpenTrafficMapUploader.PendingMap first = reloaded.peekFirst();
+        assertNotNull(first);
+        assertEquals(2415, first.id);
+        assertEquals("deadbeef", first.uperHex);
+
+        // Removing with mismatched uper does nothing; matching uper removes and persists
+        reloaded.remove(2415, "other");
+        assertEquals(2, reloaded.size());
+        reloaded.remove(2415, "deadbeef");
+        assertEquals(1, reloaded.size());
+
+        OpenTrafficMapUploader.PendingMapStore reloaded2 = new OpenTrafficMapUploader.PendingMapStore(f);
+        assertEquals(1, reloaded2.size());
+        assertEquals(8131, reloaded2.peekFirst().id);
     }
 }

@@ -127,4 +127,49 @@ public class DriveLogicTest {
         assertEquals(2, m.intersection);
         assertNull(DriveLogic.match(List.of(curved), LAT - 57 * M, LON - 70 * LON_M, 264, 4, 3.66)); // driving away
     }
+
+    @Test
+    public void prefersNearestIntersectionAlongCorridorEvenIfFartherLaneHasSmallerCrossTrack() {
+        // Three lights in a line going north:
+        //   ix 101 at +50 m (offset 1.2 m east of car)
+        //   ix 102 at +220 m (offset 0.1 m east of car — smaller cross-track!)
+        //   ix 103 at +460 m (beyond 300 m primary lookahead, inside 600 m corridor lookahead)
+        DriveLogic.Lane near = new DriveLogic.Lane(101, 1, 1,
+                new double[][]{{LAT + 50 * M, LON + 1.2 * LON_M}, {LAT - 50 * M, LON + 1.2 * LON_M}});
+        near.movements.put('S', 2);
+        DriveLogic.Lane mid = new DriveLogic.Lane(102, 1, 1,
+                new double[][]{{LAT + 220 * M, LON + 0.1 * LON_M}, {LAT + 120 * M, LON + 0.1 * LON_M}});
+        mid.movements.put('S', 4);
+        DriveLogic.Lane far = new DriveLogic.Lane(103, 1, 1,
+                new double[][]{{LAT + 460 * M, LON}, {LAT + 360 * M, LON}});
+        far.movements.put('S', 6);
+        List<DriveLogic.Lane> corridor = List.of(far, mid, near);
+
+        DriveLogic.Match primary = DriveLogic.match(corridor, LAT, LON, 0, 2.0, 3.66);
+        assertNotNull(primary);
+        assertEquals(101, primary.intersection);
+        assertEquals(50, primary.toStopBarM, 1.0);
+
+        List<DriveLogic.Match> all = DriveLogic.matchAll(
+                corridor, LAT, LON, 0, 2.0, 3.66, DriveLogic.NEXT_LOOKAHEAD_M);
+        assertEquals(3, all.size());
+        assertEquals(101, all.get(0).intersection);
+        assertEquals(102, all.get(1).intersection);
+        assertEquals(103, all.get(2).intersection);
+    }
+
+    @Test
+    public void prefersOnRoadLightOverCloserOffCenterParallelStreet() {
+        // Parallel frontage road 9 m east has a light 40 m ahead; our road has a light 120 m ahead (0.5 m offset)
+        DriveLogic.Lane frontage = new DriveLogic.Lane(201, 1, 1,
+                new double[][]{{LAT + 40 * M, LON + 9.0 * LON_M}, {LAT - 60 * M, LON + 9.0 * LON_M}});
+        frontage.movements.put('S', 2);
+        DriveLogic.Lane mainRoad = new DriveLogic.Lane(202, 1, 1,
+                new double[][]{{LAT + 120 * M, LON + 0.5 * LON_M}, {LAT + 20 * M, LON + 0.5 * LON_M}});
+        mainRoad.movements.put('S', 4);
+
+        DriveLogic.Match m = DriveLogic.match(List.of(frontage, mainRoad), LAT, LON, 0, 1.5, 3.66);
+        assertNotNull(m);
+        assertEquals(202, m.intersection);
+    }
 }
